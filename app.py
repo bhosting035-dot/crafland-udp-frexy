@@ -1,7 +1,7 @@
 """
-FREXY CRAFLAND UDP — ALL IN ONE (Multi.py)
+FF BULK LAUNCHER — ALL IN ONE (Multi.py)
 Web Dashboard + Account Manager + Live Logs + Match Engine
-POWERED BY FREXY CRAFLAND UDP
+POWERED BY TBX
 """
 
 import asyncio
@@ -17,7 +17,7 @@ import webbrowser
 from collections import deque
 from datetime import datetime
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-from urllib.parse import urlparse, parse_qs, unquote
+from urllib.parse import urlparse, parse_qs
 
 import requests
 import urllib3
@@ -117,9 +117,8 @@ STANDARD_DEFAULT_CODE = "Q07D64"
 #  GLOBAL STATE
 # ═══════════════════════════════════════════════════════════════════════
 ACCOUNTS_FILE = "accounts.json"
-LOG_BUFFER = deque(maxlen=1500)
+LOG_BUFFER = deque(maxlen=2000)
 LOG_LOCK = threading.Lock()
-STATS_LOCK = threading.Lock()
 
 STATS = {
     "total": 0,
@@ -130,15 +129,14 @@ STATS = {
     "finished": 0,
     "failed": 0,
     "attempts": 0,
-    "max_matches": 0,   # 0 = Unlimited
+    "max_matches": 600,
 }
 
 ACCOUNT_STATE = {}   # uid -> {"status": ..., "entity": ..., "matches": ...}
 SETTINGS = {
     "map_code": "",
-    "map_codes": [],    # Multiple map codes support
-    "rejoin_delay": 0.1,
-    "max_matches": 0,   # 0 = Unlimited
+    "rejoin_delay": 3.0,
+    "max_matches": 600,
     "lifetime": 600.0,
     "running": False,
 }
@@ -146,8 +144,6 @@ SETTINGS = {
 MAIN_LOOP = None
 STOP_EVENT = None
 ACCOUNT_TASKS = {}
-ACCOUNT_RUNNERS = {}
-_MAP_CACHE = {}
 
 # ═══════════════════════════════════════════════════════════════════════
 #  LOGGING
@@ -208,33 +204,6 @@ def build_match_start(map_code: str = "") -> bytes:
     template = template.replace(
         STANDARD_DEFAULT_CODE.encode().hex(), map_id.encode().hex())
     return bytes.fromhex(template)
-
-def parse_map_codes_list(raw_codes=None, raw_text="") -> list:
-    items = []
-    if isinstance(raw_codes, list):
-        for c in raw_codes:
-            s = str(c).strip()
-            if s:
-                items.append(s)
-    if raw_text:
-        for part in re.split(r"[\s,;]+", str(raw_text).strip()):
-            p = part.strip()
-            if p:
-                items.append(p)
-    # Deduplicate preserving order
-    seen = set()
-    out = []
-    for c in items:
-        if c not in seen:
-            seen.add(c)
-            out.append(c)
-    return out
-
-def get_active_map_codes() -> list:
-    codes = SETTINGS.get("map_codes") or []
-    if not codes and SETTINGS.get("map_code"):
-        codes = parse_map_codes_list(raw_text=SETTINGS["map_code"])
-    return codes if codes else [""]
 
 # ═══════════════════════════════════════════════════════════════════════
 #  AES / CRC7 / TEA
@@ -580,7 +549,7 @@ def parse_player_sync(plain):
                     return v[0] if v else None
                 return v
             eid, aid, pos_raw = g(1), g(2), g(3)
-            if isinstance(eid, int) and 0 < eid < 10_000_000:
+            if isinstance(eid, int) and 0 < eid < 100000:
                 pos = (_pos_from_bytes(pos_raw) or _pos_from_nested(pos_raw)
                        or (0.0, 0.0, 0.0))
                 return (int(eid),
@@ -590,14 +559,14 @@ def parse_player_sync(plain):
     if len(plain) >= 24:
         try:
             eid, aid, x, y, z, _st = struct.unpack("<IIfffI", plain[:24])
-            if 0 < eid < 10_000_000:
+            if 0 < eid < 100000:
                 return int(eid), int(aid), (x, y, z)
         except Exception:
             pass
     if len(plain) >= 8:
         try:
             eid, aid = struct.unpack("<II", plain[:8])
-            if 0 < eid < 10_000_000:
+            if 0 < eid < 100000:
                 return int(eid), int(aid), (0.0, 0.0, 0.0)
         except Exception:
             pass
@@ -900,19 +869,28 @@ async def tcp_heartbeat(writer, stop, s, interval=1.0):
 #  PHASE 1
 # ═══════════════════════════════════════════════════════════════════════
 def phase1_build_match_start(map_code: str) -> bytes:
-    code_key = (map_code or "").strip()
-    if code_key in _MAP_CACHE:
-        return _MAP_CACHE[code_key]
-    map_id, is_craftland = parse_map_code(code_key)
-    raw = build_match_start(code_key)
+    try:
+        map_id, is_craftland = parse_map_code(map_code)
+    except ValueError as e:
+        err(f"cannot parse map code: {e}")
+        raise
+    if map_id is None:
+        info("no map code → default BR template (Q07D64)")
+    else:
+        kind = "CRAFTLAND" if is_craftland else "STANDARD BR"
+        ok(f"map code: {map_id!r}  ({kind}, {len(map_id)} chars)")
+    raw = build_match_start(map_code)
+    info(f"MATCH-START built: {len(raw)} bytes")
     if map_id:
         if map_id.encode() not in raw:
             raise RuntimeError("map code not found in MATCH-START")
+        ok(f"short form embedded ✓")
         if is_craftland:
             full = f"#FREEFIRE{map_id}"
-            if full.encode() not in raw:
+            if full.encode() in raw:
+                ok(f"full form embedded ✓")
+            else:
                 raise RuntimeError("full form not found")
-    _MAP_CACHE[code_key] = raw
     return raw
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -922,17 +900,18 @@ async def phase2_send_and_wait(uid: str, pwd: str, raw_match_start: bytes):
     try:
         s = await asyncio.to_thread(login, uid, pwd)
     except Exception as e:
-        err(f"[{uid}] Login failed: {e}")
+        err(f"login failed: {e}")
         return None
-
+    ok(f"account={s['acc_id']} nick={s['nickname']!r} region={s['region']}")
+    info(f"TCP target: {s['host']}:{s['port']}")
     try:
         reader, writer = await asyncio.wait_for(
             asyncio.open_connection(s["host"], s["port"]),
             timeout=CONNECT_TIMEOUT)
     except Exception as e:
-        err(f"[{uid}] TCP connect failed: {e}")
+        err(f"TCP connect failed: {e}")
         return None
-
+    ok("TCP connected")
     fr = FrameReader(reader)
     stop = asyncio.Event()
     bt = None
@@ -945,62 +924,66 @@ async def phase2_send_and_wait(uid: str, pwd: str, raw_match_start: bytes):
                 + bytes(4) + len(enc).to_bytes(4, "big") + enc)
         writer.write(auth)
         await writer.drain()
-
-        # Ultra-fast initial AUTH frame drain (break as soon as initial frames stop)
+        ok(f"AUTH sent ({len(auth)}B)")
         t0 = time.time()
-        got_rx = False
-        while time.time() - t0 < 2.0:
-            f = await fr.next_frame(timeout=0.25 if got_rx else 0.5)
+        while time.time() - t0 < 3.0:
+            f = await fr.next_frame(timeout=0.5)
             if f:
-                got_rx = True
+                info(f"RX {f[0].hex()} {len(f[1])}B")
             elif reader.at_eof():
-                err(f"[{uid}] Server closed after AUTH")
+                err("server closed after AUTH")
                 return None
-            elif got_rx:
-                break
-
         c = (_fv(1, 6) + _fb(2, _fv(1, 3) + _fs(2, "2019121269")
                               + _fv(3, 2) + _fv(4, 1)))
         writer.write(tcp_frame("1d14", c, s["key"], s["iv"]))
         await writer.drain()
-
-        await asyncio.sleep(0.15)
+        ok("1d14 sent")
+        await asyncio.sleep(0.4)
         writer.write(tcp_frame(MATCH_OPCODE, bytes.fromhex(PRELOAD_HEX),
                                s["key"], s["iv"]))
         await writer.drain()
-
+        ok(f"preload sent")
         pre_deadline = time.time() + PRELOAD_WAIT
         while time.time() < pre_deadline:
-            f = await fr.next_frame(timeout=0.4)
+            f = await fr.next_frame(timeout=0.5)
             if not f:
                 if reader.at_eof():
-                    err(f"[{uid}] Server closed during preload")
+                    err("server closed during preload")
                     return None
                 continue
             op, payload = f
+            if op.hex() == "df00":
+                continue
             if op.hex() != "0e00":
                 continue
             tree = parse_proto(payload)
-            if to_int(_first(tree, 4)) == 32:
+            f4 = _first(tree, 4)
+            info(f"0e00 field4={f4} len={len(payload)}")
+            if to_int(f4) == 32:
+                ok("preload ack received")
                 break
-
+        ok(f"sending MATCH-START ({len(raw_match_start)}B)")
         writer.write(tcp_frame(MATCH_OPCODE, raw_match_start, s["key"], s["iv"]))
         await writer.drain()
-
+        ok("MATCH-START sent")
         bt = asyncio.create_task(tcp_heartbeat(writer, stop, s, TCP_HEARTBEAT))
+        info(f"waiting ≤{MATCH_WAIT}s for UDP server…")
         deadline = time.time() + MATCH_WAIT
         while time.time() < deadline:
             f = await fr.next_frame(timeout=1.0)
             if not f:
                 if reader.at_eof():
-                    err(f"[{uid}] Server closed before match response")
+                    err("server closed before match response")
                     break
                 continue
             op, payload = f
+            if op.hex() == "df00":
+                continue
             if op.hex() != "0e00":
                 continue
             tree = parse_proto(payload)
             f4 = _first(tree, 4)
+            info(f"0e00 field4={f4} len={len(payload)}")
             if to_int(f4) == 16:
                 inner = _first(tree, 5)
                 if isinstance(inner, (bytes, bytearray)):
@@ -1013,24 +996,28 @@ async def phase2_send_and_wait(uid: str, pwd: str, raw_match_start: bytes):
                         room_code = to_str(_first(inner, 19))
                         room_name = to_str(_first(inner, 20))
                         mask = _resolve_mask(to_str(_first(inner, 42)))
+                        ok(f"UDP server: {udp}")
+                        ok(f"UDP key   : {udp_key}")
+                        ok(f"mask      : {mask}")
+                        ok(f"match_id  : {match_id}")
+                        ok(f"room_code : {room_code!r}")
                         result = {
                             "udp_server": udp, "udp_key": udp_key,
                             "mask": mask, "match_id": match_id,
                             "account_id": int(s["acc_id"]),
                             "room_code": room_code, "room_name": room_name,
-                            "nickname": s["nickname"],
                         }
                         return result
             udp = find_udp_server(tree)
             if udp:
+                ok(f"UDP server (fallback): {udp}")
                 result = {
                     "udp_server": udp, "udp_key": "", "mask": DEFAULT_MASK,
                     "match_id": 0, "account_id": int(s["acc_id"]),
                     "room_code": "", "room_name": "",
-                    "nickname": s["nickname"],
                 }
                 return result
-        err(f"[{uid}] No UDP server received")
+        err("no UDP server received")
         return None
     finally:
         if bt is not None and not bt.done():
@@ -1050,14 +1037,13 @@ async def phase2_send_and_wait(uid: str, pwd: str, raw_match_start: bytes):
 # ═══════════════════════════════════════════════════════════════════════
 class MatchSession:
     _counter = 0
-    def __init__(self, tag, uid, match, lifetime, map_label="Q07D64"):
+    def __init__(self, tag, uid, match, lifetime):
         MatchSession._counter += 1
         self.session_id = MatchSession._counter
         self.tag = tag
         self.uid = uid
         self.match = match
         self.lifetime = lifetime
-        self.map_label = map_label or "Q07D64"
         self.join_confirmed = asyncio.Event()
         self.joined = False
         self.entity_id = None
@@ -1101,11 +1087,11 @@ class MatchSession:
         try:
             key = bytes.fromhex(key_hex)
         except Exception:
-            err(f"{self.tag} Bad udp_key")
+            err(f"{self.tag} bad udp_key")
             self.join_confirmed.set()
             return
         if len(key) != 16:
-            err(f"{self.tag} udp_key invalid length")
+            err(f"{self.tag} udp_key not 16B")
             self.join_confirmed.set()
             return
         if not (isinstance(mask, str) and len(mask) == 5
@@ -1115,7 +1101,7 @@ class MatchSession:
             host, port = self.udp_server.rsplit(":", 1)
             port = int(port)
         except Exception as e:
-            err(f"{self.tag} Invalid UDP server: {e}")
+            err(f"{self.tag} invalid UDP server: {e}")
             self.join_confirmed.set()
             return
         ip = await resolve_host(host)
@@ -1129,7 +1115,7 @@ class MatchSession:
             sock.close()
             self.join_confirmed.set()
             return
-
+        info(f"{self.tag} M#{self.session_id} UDP → {self.udp_server}")
         recv_orders = set()
         ack_next = [0]
         last_ack_time = [time.time()]
@@ -1138,12 +1124,25 @@ class MatchSession:
         t_ping_base = [time.time()]
         cmd176_seen = [False]
         my_entity = {"id": None, "spawn": (0.0, 0.0, 0.0), "aid": None}
+        rx_n = [0]
+        ping_n = [0]
+        ack_n = [0]
 
-        async def tx(pkt):
+        def _hs(h):
+            return (f"msg=0x{h['msg_key']:02x} cmd={h['cmd']:<5} "
+                    f"flags={h['flags']} len={h['length']:<4} "
+                    f"crc={'OK' if h['crc_ok'] else 'BAD'}")
+
+        async def tx(pkt, label):
             try:
                 await loop.sock_sendall(sock, pkt)
-            except OSError:
-                pass
+            except OSError as e:
+                warn(f"{self.tag} send error: {e}")
+                return
+            h = decode_header(pkt, key, mask)
+            print(f"[{_ts()}] → {self.tag} M#{self.session_id} "
+                  f"{label:<20} ({len(pkt):>3}B) "
+                  f"{_hs(h) if h else ''}", flush=True)
 
         async def rx(timeout=1.0):
             try:
@@ -1151,7 +1150,8 @@ class MatchSession:
                     loop.sock_recv(sock, 65536), timeout=timeout)
             except asyncio.TimeoutError:
                 return None
-            except OSError:
+            except OSError as e:
+                warn(f"{self.tag} recv error: {e}")
                 return b""
 
         def body_plain(h, pkt):
@@ -1162,21 +1162,26 @@ class MatchSession:
                 pl = strip_tea_pad(pl)
             return pl
 
-        async def send_ack(n):
+        async def send_ack(n, force=False):
+            ack_n[0] += 1
             last_ack_time[0] = time.time()
-            await tx(pkt_ack(n, key, mask, msg_key=0x68))
+            await tx(pkt_ack(n, key, mask, msg_key=0x68),
+                     f"ACK next={n}" + (" (force)" if force else ""))
 
         async def handle(data):
             h = decode_header(data, key, mask)
             if not h:
                 return None
+            rx_n[0] += 1
             if h["cmd"] == 176 and not cmd176_seen[0]:
                 plain = body_plain(h, data)
                 eid, aid, pos = parse_player_sync(plain)
-                cmd176_seen[0] = True
-                my_entity["id"] = eid if eid else account_id
-                my_entity["spawn"] = pos
-                my_entity["aid"] = aid
+                if eid:
+                    cmd176_seen[0] = True
+                    my_entity["id"] = eid
+                    my_entity["spawn"] = pos
+                    my_entity["aid"] = aid
+                    ok(f"{self.tag} M#{self.session_id} JOINED entity={eid}")
             oid = h.get("orderId")
             if oid is not None and h["cmd"] != 2:
                 recv_orders.add(oid)
@@ -1194,6 +1199,7 @@ class MatchSession:
                     (time.time() - t_ping_base[0]) * 1000)) & 0xFFFFFFFF
                 try:
                     await loop.sock_sendall(sock, pkt_ping(tick, key, mask))
+                    ping_n[0] += 1
                 except OSError:
                     break
                 try:
@@ -1225,18 +1231,17 @@ class MatchSession:
                 highest = max(recv_orders) + 1
                 if highest > ack_next[0]:
                     ack_next[0] = highest
-                    await send_ack(highest)
+                    await send_ack(highest, force=True)
 
         ping_task = asyncio.create_task(ping_loop())
         idle_task = asyncio.create_task(idle_loop())
         try:
             suffix = str(1000 + secrets.randbelow(9000))
-            await tx(pkt_hello(str(account_id), suffix, key, mask))
-            deadline = time.time() + 6.0
+            await tx(pkt_hello(str(account_id), suffix, key, mask),
+                     f"HELLO suffix={suffix}")
+            deadline = time.time() + 8.0
             while time.time() < deadline:
-                if self.stop.is_set():
-                    return
-                data = await rx(0.4)
+                data = await rx(0.5)
                 if data is None:
                     continue
                 if data == b"":
@@ -1244,16 +1249,13 @@ class MatchSession:
                 h = await handle(data)
                 if h and h["cmd"] == 1 and h["msg_key"] != 0x5E:
                     break
-
             await tx(pkt_auth3043(1, account_id, match_id, key, mask,
-                                  order_id=0, msg_key=0x60))
+                                  order_id=0, msg_key=0x60), "AUTH-3043 #1")
             await tx(pkt_auth3043(2, account_id, match_id, key, mask,
-                                  order_id=1, msg_key=0x5E))
-            deadline = time.time() + 6.0
+                                  order_id=1, msg_key=0x5E), "AUTH-3043 #2")
+            deadline = time.time() + 8.0
             while time.time() < deadline:
-                if self.stop.is_set():
-                    return
-                data = await rx(0.4)
+                data = await rx(0.5)
                 if data is None:
                     continue
                 if data == b"":
@@ -1261,47 +1263,54 @@ class MatchSession:
                 h = await handle(data)
                 if h and h["cmd"] in (3044, 3045):
                     break
-
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(1.0)
             await tx(pkt_auth448(account_id, match_id, room_code, room_name,
-                                 key, mask, order_id=2, msg_key=0x60))
-
+                                 key, mask, order_id=2, msg_key=0x60),
+                     "AUTH-448")
             ent_deadline = time.time() + ENTITY_WAIT
             while time.time() < ent_deadline and not cmd176_seen[0]:
                 if self.stop.is_set():
                     break
-                data = await rx(0.35)
+                data = await rx(0.4)
                 if data is None:
                     await force_ack_if_needed()
                     continue
                 if data == b"":
                     break
                 await handle(data)
-
             self.joined = cmd176_seen[0]
             if self.joined:
                 self.entity_id = my_entity["id"]
             self.join_confirmed.set()
-
             if not self.joined:
-                warn(f"{self.tag} Not joined (timeout waiting sync)")
+                warn(f"{self.tag} M#{self.session_id} no cmd=176")
                 return
-
             deadline = t_ping_base[0] + self.lifetime
+            last_report = time.time()
             while (time.time() < deadline
                    and not self.stop.is_set()
                    and not stop_udp.is_set()):
                 data = await rx(0.5)
                 if data is None:
                     await force_ack_if_needed()
+                    if time.time() - last_report > 30:
+                        el = time.time() - t_ping_base[0]
+                        info(f"{self.tag} M#{self.session_id} t+{el:.0f}s "
+                             f"rx={rx_n[0]} ping={ping_n[0]} ack={ack_n[0]}")
+                        last_report = time.time()
                     continue
                 if data == b"":
+                    warn(f"{self.tag} M#{self.session_id} socket closed "
+                         f"at t+{time.time()-t_ping_base[0]:.0f}s")
                     break
                 await handle(data)
+            el = time.time() - t_ping_base[0]
+            ok(f"{self.tag} M#{self.session_id} finished: {el:.0f}s "
+               f"rx={rx_n[0]} ping={ping_n[0]} ack={ack_n[0]}")
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            err(f"{self.tag} Session error: {e!r}")
+            err(f"{self.tag} M#{self.session_id} crashed: {e!r}")
         finally:
             self.ended_at = time.time()
             self.join_confirmed.set()
@@ -1317,8 +1326,6 @@ class MatchSession:
 #  ACCOUNT LOOP
 # ═══════════════════════════════════════════════════════════════════════
 async def sleep_with_stop(delay, stop_event):
-    if delay <= 0:
-        return stop_event.is_set()
     try:
         await asyncio.wait_for(stop_event.wait(), timeout=delay)
         return True
@@ -1326,22 +1333,17 @@ async def sleep_with_stop(delay, stop_event):
         return False
 
 class AccountRunner:
-    _runner_seq = 0
     def __init__(self, uid, pwd):
-        AccountRunner._runner_seq += 1
-        self._offset = AccountRunner._runner_seq - 1
         self.uid = uid
         self.pwd = pwd
         self.sessions = []
-        self.matches_finished = ACCOUNT_STATE.get(uid, {}).get("matches_finished", 0)
-        self.matches_started = ACCOUNT_STATE.get(uid, {}).get("matches_started", 0)
+        self.matches_finished = 0
+        self.matches_started = 0
         self.stop = asyncio.Event()
         self.task = None
         self.status = "idle"
         self.entity_id = None
-        self.current_map = ""
         self.iteration = 0
-        self.current_session = None
 
     def update_state(self):
         st = ACCOUNT_STATE.setdefault(self.uid, {})
@@ -1350,10 +1352,9 @@ class AccountRunner:
         st["matches_started"] = self.matches_started
         st["matches_finished"] = self.matches_finished
         st["entity_id"] = self.entity_id
-        st["current_map"] = self.current_map
         st["active_sessions"] = len([s for s in self.sessions if not s.is_done()])
         st["uptime"] = int(time.time() - getattr(self, "started_at", time.time())) \
-            if self.status not in ("idle", "stopped", "error") else 0
+            if self.status == "running" else 0
 
     def start(self):
         self.task = asyncio.create_task(self.run())
@@ -1361,9 +1362,7 @@ class AccountRunner:
 
     async def stop_now(self):
         self.stop.set()
-        if self.current_session:
-            await self.current_session.stop_now()
-        for s in list(self.sessions):
+        for s in self.sessions:
             await s.stop_now()
         if self.task and not self.task.done():
             self.task.cancel()
@@ -1374,115 +1373,65 @@ class AccountRunner:
         self.started_at = time.time()
         self.status = "running"
         self.update_state()
+        raw = None
         tag = f"[{self.uid}]"
-        info(f"{tag} Runner started")
-
         try:
-            while not self.stop.is_set() and not STOP_EVENT.is_set():
-                max_cap = int(SETTINGS.get("max_matches") or 0)
-                if max_cap > 0 and STATS["joined"] >= max_cap:
-                    info(f"{tag} Global match cap ({max_cap}) reached")
-                    break
-
-                self.iteration += 1
-                codes = get_active_map_codes()
-                map_code = codes[(self._offset + self.iteration - 1) % len(codes)]
-                map_label = map_code if map_code else STANDARD_DEFAULT_CODE
-                self.current_map = map_label
-
-                try:
-                    raw = await asyncio.to_thread(phase1_build_match_start, map_code)
-                except Exception as e:
-                    err(f"{tag} Map error ({map_label}): {e}")
-                    self.status = "error"
-                    self.update_state()
-                    await sleep_with_stop(2.0, self.stop)
-                    continue
-
-                try:
-                    self.status = f"starting ({map_label})"
-                    self.update_state()
-
-                    match = await phase2_send_and_wait(self.uid, self.pwd, raw)
-                    with STATS_LOCK:
-                        STATS["attempts"] += 1
-
-                    if not match:
-                        with STATS_LOCK:
-                            STATS["failed"] += 1
-                        warn(f"{tag} Match start failed, retrying...")
-                        await sleep_with_stop(max(0.5, float(SETTINGS["rejoin_delay"])), self.stop)
-                        continue
-
-                    session = MatchSession(
-                        tag, self.uid, match,
-                        float(SETTINGS["lifetime"]),
-                        map_label=map_label,
-                    )
-                    self.current_session = session
-                    session.start()
-                    await session.join_confirmed.wait()
-
-                    if session.joined:
-                        self.status = "joined"
-                        self.entity_id = session.entity_id
-                        self.matches_started += 1
-                        with STATS_LOCK:
-                            STATS["joined"] += 1
-                        self.sessions.append(session)
-                        self.update_state()
-                        ok(f"{tag} ✓ Match Joined! Map={map_label} | Entity={session.entity_id} | Played={self.matches_finished}")
-
-                        # Wait for current match to finish, then immediately start next match!
-                        try:
-                            await session.task
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception:
-                            pass
-
-                        if session in self.sessions:
-                            self.sessions.remove(session)
-                        self.matches_finished += 1
-                        with STATS_LOCK:
-                            STATS["finished"] += 1
-                        dur = int(session.uptime())
-                        ok(f"{tag} ✔ Match Completed ({dur}s) | Total Played={self.matches_finished}")
-                        self.current_session = None
-                        self.status = "running"
-                        self.update_state()
-                    else:
-                        with STATS_LOCK:
-                            STATS["failed"] += 1
-                        await session.stop_now()
-                        self.current_session = None
-                        self.status = "running"
-                        self.update_state()
-
-                    if self.stop.is_set() or STOP_EVENT.is_set():
-                        break
-
-                    delay = float(SETTINGS.get("rejoin_delay") or 0.0)
-                    if delay > 0:
-                        await sleep_with_stop(delay, self.stop)
-
-                except asyncio.CancelledError:
-                    raise
-                except Exception as e:
-                    err(f"{tag} Loop error: {e!r}")
-                    await sleep_with_stop(1.0, self.stop)
-        except asyncio.CancelledError:
-            pass
-        finally:
-            if self.current_session:
-                await self.current_session.stop_now()
-                self.current_session = None
-            for s in list(self.sessions):
-                await s.stop_now()
-            self.sessions.clear()
-            self.status = "stopped"
+            raw = await asyncio.to_thread(
+                phase1_build_match_start, SETTINGS["map_code"])
+        except Exception as e:
+            err(f"{tag} phase1 failed: {e}")
+            self.status = "error"
             self.update_state()
-            info(f"{tag} Stopped (Total Played={self.matches_finished})")
+            return
+        while not self.stop.is_set() and SETTINGS["running"]:
+            if STOP_EVENT.is_set():
+                break
+            self.iteration += 1
+            try:
+                self.status = f"attempt#{self.iteration}"
+                self.update_state()
+                match = await phase2_send_and_wait(self.uid, self.pwd, raw)
+                if not match:
+                    STATS["attempts"] += 1
+                    STATS["failed"] += 1
+                    warn(f"{tag} phase2 failed")
+                    await sleep_with_stop(SETTINGS["rejoin_delay"], self.stop)
+                    continue
+                STATS["attempts"] += 1
+                session = MatchSession(tag, self.uid, match,
+                                       SETTINGS["lifetime"])
+                session.start()
+                await session.join_confirmed.wait()
+                if session.joined:
+                    self.status = "joined"
+                    self.entity_id = session.entity_id
+                    self.matches_started += 1
+                    STATS["joined"] += 1
+                    ok(f"{tag} ✓ JOINED entity={session.entity_id}")
+                    self.sessions.append(session)
+                else:
+                    warn(f"{tag} ✗ not joined")
+                    await session.stop_now()
+                # remove finished
+                finished = [s for s in self.sessions if s.is_done()]
+                for s in finished:
+                    self.sessions.remove(s)
+                    self.matches_finished += 1
+                    STATS["finished"] += 1
+                self.update_state()
+                if not SETTINGS["running"]:
+                    break
+                if STATS["joined"] >= SETTINGS["max_matches"]:
+                    info("global cap reached")
+                    break
+                await sleep_with_stop(SETTINGS["rejoin_delay"], self.stop)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                err(f"{tag} iter crashed: {e!r}")
+                await sleep_with_stop(SETTINGS["rejoin_delay"], self.stop)
+        self.status = "stopped"
+        self.update_state()
 
 # ═══════════════════════════════════════════════════════════════════════
 #  ACCOUNTS IO
@@ -1521,17 +1470,15 @@ def save_accounts(accounts):
 def refresh_stats():
     accs = load_accounts()
     STATS["total"] = len(accs)
-    active_cnt = 0
-    for u, s in ACCOUNT_STATE.items():
-        st = str(s.get("status", ""))
-        if st in ("running", "joined") or st.startswith("starting"):
-            active_cnt += 1
-    STATS["active"] = active_cnt
-    STATS["offline"] = max(0, len(accs) - active_cnt)
+    STATS["active"] = sum(1 for u, s in ACCOUNT_STATE.items()
+                          if s.get("status") in ("running", "joined",
+                                                  "attempt")
+                          or str(s.get("status", "")).startswith("attempt"))
+    STATS["offline"] = max(0, len(accs) - STATS["active"])
     STATS["running"] = sum(
         (s.get("active_sessions") or 0)
         for s in ACCOUNT_STATE.values())
-    STATS["max_matches"] = int(SETTINGS.get("max_matches") or 0)
+    STATS["max_matches"] = SETTINGS["max_matches"]
 
 # ═══════════════════════════════════════════════════════════════════════
 #  WEB SERVER
@@ -1541,7 +1488,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>FREXY CRAFLAND UDP — Bulk Match Launcher</title>
+<title>FF Bulk Launcher — POWERED BY TBX</title>
 <style>
 *{margin:0;padding:0;box-sizing:border-box}
 body{
@@ -1549,6 +1496,7 @@ body{
   background:#0a0a12;color:#e8e8f0;
   min-height:100vh;overflow-x:hidden;
 }
+/* Animated RGB background */
 body::before{
   content:'';position:fixed;inset:-50%;z-index:-1;
   background:conic-gradient(from 0deg,
@@ -1575,7 +1523,7 @@ body::before{
 .container{max-width:1400px;margin:0 auto;padding:20px}
 .header{text-align:center;padding:28px 0 18px}
 .title{
-  font-size:2.5rem;font-weight:900;letter-spacing:2px;
+  font-size:2.6rem;font-weight:900;letter-spacing:2px;
   animation:rgbtext 6s linear infinite;
 }
 .subtitle{margin-top:6px;color:#9aa3b2;letter-spacing:4px;
@@ -1584,7 +1532,7 @@ body::before{
   animation:rgbtext 4s linear infinite;font-size:1rem}
 
 .stats-grid{
-  display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));
+  display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));
   gap:14px;margin:22px 0;
 }
 .stat-card{
@@ -1594,9 +1542,9 @@ body::before{
   transition:transform .25s;
 }
 .stat-card:hover{transform:translateY(-3px)}
-.stat-label{color:#8a92a6;font-size:.73rem;letter-spacing:1.4px;
+.stat-label{color:#8a92a6;font-size:.75rem;letter-spacing:1.5px;
   text-transform:uppercase;font-weight:600}
-.stat-value{font-size:1.95rem;font-weight:800;margin-top:6px;
+.stat-value{font-size:2rem;font-weight:800;margin-top:6px;
   animation:rgbtext 5s linear infinite}
 
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px}
@@ -1638,21 +1586,6 @@ label{font-size:.75rem;color:#8a92a6;display:block;
 .btn-sm{padding:6px 10px;font-size:.72rem}
 .row{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
 
-.map-chips{
-  display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;
-  min-height:32px;padding:6px;background:#0f1220;
-  border:1px solid #2a2e44;border-radius:8px;align-items:center;
-}
-.map-chip{
-  display:inline-flex;align-items:center;gap:6px;
-  background:#1c2238;border:1px solid #00c3ff66;color:#00e5ff;
-  padding:4px 10px;border-radius:16px;font-size:.78rem;font-weight:600;
-}
-.map-chip button{
-  background:none;border:none;color:#ff5470;cursor:pointer;
-  font-weight:900;font-size:.9rem;line-height:1;padding:0 2px;
-}
-
 .acc-table{width:100%;border-collapse:collapse;font-size:.82rem}
 .acc-table th{
   background:#151829;color:#8a92a6;text-align:left;padding:10px 8px;
@@ -1674,7 +1607,7 @@ label{font-size:.75rem;color:#8a92a6;display:block;
 
 .logs-box{
   background:#05060d;border:1px solid #2a2e44;border-radius:10px;
-  height:360px;overflow-y:auto;padding:12px;
+  height:380px;overflow-y:auto;padding:12px;
   font-family:'Consolas','Monaco',monospace;font-size:.78rem;
   line-height:1.55;
 }
@@ -1704,8 +1637,8 @@ label{font-size:.75rem;color:#8a92a6;display:block;
 ::-webkit-scrollbar-thumb:hover{background:#00c3ff55}
 
 .upload-zone{
-  border:2px dashed #2a2e44;border-radius:10px;padding:18px;
-  text-align:center;cursor:pointer;transition:.2s;margin-top:12px;
+  border:2px dashed #2a2e44;border-radius:10px;padding:20px;
+  text-align:center;cursor:pointer;transition:.2s;
 }
 .upload-zone:hover{border-color:#00c3ff;background:#00c3ff11}
 .upload-zone.drag{border-color:#00e676;background:#00e67611}
@@ -1718,55 +1651,47 @@ label{font-size:.75rem;color:#8a92a6;display:block;
 <body>
 <div class="container">
   <div class="header">
-    <div class="title">FREXY CRAFLAND UDP</div>
-    <div class="subtitle">Ultra Fast · Unlimited · Multi-Map</div>
-    <div class="powered">POWERED BY FREXY CRAFLAND UDP</div>
+    <div class="title">FF BULK LAUNCHER</div>
+    <div class="subtitle">Manage · Launch · Monitor</div>
+    <div class="powered">POWERED BY TBX</div>
   </div>
 
   <div class="stats-grid" id="statsGrid">
-    <div class="stat-card"><div class="stat-label">Total Accounts</div>
+    <div class="stat-card"><div class="stat-label">Total</div>
       <div class="stat-value" id="s-total">0</div></div>
     <div class="stat-card"><div class="stat-label">Active</div>
       <div class="stat-value" id="s-active">0</div></div>
-    <div class="stat-card"><div class="stat-label">Running Now</div>
-      <div class="stat-value" id="s-running">0</div></div>
-    <div class="stat-card"><div class="stat-label">Total Joined</div>
+    <div class="stat-card"><div class="stat-label">Joined</div>
       <div class="stat-value" id="s-joined">0</div></div>
-    <div class="stat-card"><div class="stat-label">Matches Played</div>
-      <div class="stat-value" id="s-finished">0</div></div>
     <div class="stat-card"><div class="stat-label">Offline</div>
       <div class="stat-value" id="s-offline">0</div></div>
+    <div class="stat-card"><div class="stat-label">Running</div>
+      <div class="stat-value" id="s-running">0</div></div>
+    <div class="stat-card"><div class="stat-label">Finished</div>
+      <div class="stat-value" id="s-finished">0</div></div>
     <div class="stat-card"><div class="stat-label">Failed</div>
       <div class="stat-value" id="s-failed">0</div></div>
-    <div class="stat-card"><div class="stat-label">Match Limit</div>
-      <div class="stat-value" id="s-max">∞</div></div>
+    <div class="stat-card"><div class="stat-label">Max Cap</div>
+      <div class="stat-value" id="s-max">600</div></div>
   </div>
 
   <div class="grid2">
     <div class="panel">
-      <h2>⚙️ Settings & Multi-Map</h2>
-      <label>Add Map Code (multiple supported, comma or newline allowed)</label>
-      <div style="display:flex;gap:8px">
-        <input id="set-map-input" placeholder="e.g. B01013 or #FREEFIRE.../1" style="flex:1">
-        <button class="btn btn-purple" onclick="addMapCode()">➕ Add</button>
-        <button class="btn btn-red btn-sm" onclick="clearMapCodes()" title="Clear all maps">🗑️</button>
-      </div>
-      <div class="map-chips" id="mapChips">
-        <span style="color:#5a6078;font-size:.78rem">Default BR (Q07D64)</span>
-      </div>
-
+      <h2>⚙️ Settings</h2>
+      <label>Map Code (blank = default Q07D64)</label>
+      <input id="set-map" placeholder="e.g. B01013  or  #FREEFIRE.../1">
       <div class="row">
-        <div style="flex:1;min-width:110px">
+        <div style="flex:1;min-width:120px">
           <label>Rejoin Delay (s)</label>
-          <input id="set-delay" type="number" step="0.1" min="0" value="0.1">
+          <input id="set-delay" type="number" step="0.5" value="3">
         </div>
-        <div style="flex:1;min-width:110px">
-          <label>Max Limit (0 = ∞)</label>
-          <input id="set-max" type="number" min="0" value="0">
+        <div style="flex:1;min-width:120px">
+          <label>Max Matches</label>
+          <input id="set-max" type="number" value="600">
         </div>
-        <div style="flex:1;min-width:110px">
+        <div style="flex:1;min-width:120px">
           <label>Match Lifetime (s)</label>
-          <input id="set-lifetime" type="number" min="10" value="600">
+          <input id="set-lifetime" type="number" value="600">
         </div>
       </div>
       <div class="row">
@@ -1798,8 +1723,8 @@ label{font-size:.75rem;color:#8a92a6;display:block;
            ondragover="event.preventDefault();this.classList.add('drag')"
            ondragleave="this.classList.remove('drag')"
            ondrop="dropFile(event)">
-        📁 Drop JSON / TXT file here, or click to browse<br>
-        <small style="color:#5a6078">Auto-format supported (array, {accounts:[]}, or uid:pass)</small>
+        📁 Drop JSON file here, or click to browse<br>
+        <small style="color:#5a6078">Auto-format supported (array or {accounts:[]})</small>
       </div>
     </div>
   </div>
@@ -1817,12 +1742,12 @@ label{font-size:.75rem;color:#8a92a6;display:block;
       <table class="acc-table">
         <thead>
           <tr>
-            <th>UID</th><th>Status</th><th>Map</th><th>Entity</th>
-            <th>Joined</th><th>Matches Played</th><th>Actions</th>
+            <th>UID</th><th>Status</th><th>Entity</th>
+            <th>Started</th><th>Finished</th><th>Actions</th>
           </tr>
         </thead>
         <tbody id="accBody">
-          <tr><td colspan="7" style="text-align:center;color:#5a6078;padding:20px">
+          <tr><td colspan="6" style="text-align:center;color:#5a6078;padding:20px">
             No accounts loaded</td></tr>
         </tbody>
       </table>
@@ -1837,13 +1762,12 @@ label{font-size:.75rem;color:#8a92a6;display:block;
     <div class="logs-box" id="logsBox"></div>
   </div>
 
-  <div class="footer">FREXY CRAFLAND UDP · <span>POWERED BY FREXY CRAFLAND UDP</span></div>
+  <div class="footer">FF Bulk Launcher · <span>POWERED BY TBX</span></div>
 </div>
 
 <script>
 const API = '';
 let lastLogCount = 0;
-let mapCodes = [];
 
 function toast(msg, type='info'){
   const t = document.createElement('div');
@@ -1857,67 +1781,12 @@ function toast(msg, type='info'){
 async function api(path, opts){
   try{
     const r = await fetch(API + path, opts);
-    return await r.json();
+    const j = await r.json();
+    return j;
   }catch(e){
     toast('Network error: ' + e, 'err');
     return {ok:false};
   }
-}
-
-function renderMapChips(){
-  const box = document.getElementById('mapChips');
-  if(!mapCodes.length){
-    box.innerHTML = '<span style="color:#5a6078;font-size:.78rem">Default BR (Q07D64)</span>';
-    return;
-  }
-  box.innerHTML = '';
-  mapCodes.forEach((code, idx) => {
-    const chip = document.createElement('span');
-    chip.className = 'map-chip';
-    chip.innerHTML = `<span>${code}</span><button onclick="removeMapCode(${idx})" title="Remove">×</button>`;
-    box.appendChild(chip);
-  });
-}
-
-function addMapCode(){
-  const inp = document.getElementById('set-map-input');
-  const raw = inp.value.trim();
-  if(!raw){ toast('Enter map code(s) first', 'err'); return; }
-  const parts = raw.split(/[\s,;]+/).map(s => s.trim()).filter(Boolean);
-  let added = 0;
-  for(const p of parts){
-    if(!mapCodes.includes(p)){
-      mapCodes.push(p);
-      added++;
-    }
-  }
-  inp.value = '';
-  renderMapChips();
-  saveSettings(true);
-  if(added) toast(`Added ${added} map code(s)`, 'ok');
-}
-
-function removeMapCode(idx){
-  mapCodes.splice(idx, 1);
-  renderMapChips();
-  saveSettings(true);
-}
-
-function clearMapCodes(){
-  mapCodes = [];
-  renderMapChips();
-  saveSettings(true);
-  toast('Map list cleared (using default Q07D64)', 'ok');
-}
-
-async function loadSettings(){
-  const j = await api('/api/settings');
-  if(!j.ok) return;
-  mapCodes = Array.isArray(j.map_codes) ? j.map_codes : [];
-  renderMapChips();
-  document.getElementById('set-delay').value = j.rejoin_delay ?? 0.1;
-  document.getElementById('set-max').value = j.max_matches ?? 0;
-  document.getElementById('set-lifetime').value = j.lifetime ?? 600;
 }
 
 async function loadStats(){
@@ -1930,7 +1799,7 @@ async function loadStats(){
   document.getElementById('s-running').textContent = j.running;
   document.getElementById('s-finished').textContent = j.finished;
   document.getElementById('s-failed').textContent = j.failed;
-  document.getElementById('s-max').textContent = (j.max_matches && j.max_matches > 0) ? j.max_matches : '∞';
+  document.getElementById('s-max').textContent = j.max_matches;
 }
 
 async function loadAccounts(){
@@ -1939,7 +1808,7 @@ async function loadAccounts(){
   document.getElementById('accCount').textContent = j.accounts.length;
   const tbody = document.getElementById('accBody');
   if(j.accounts.length === 0){
-    tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:#5a6078;padding:20px">No accounts loaded</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:#5a6078;padding:20px">No accounts loaded</td></tr>';
     return;
   }
   tbody.innerHTML = '';
@@ -1947,7 +1816,7 @@ async function loadAccounts(){
     const st = a.state || {};
     const status = st.status || 'idle';
     let stCls = 'st-idle';
-    if(status.startsWith('starting')) stCls = 'st-attempt';
+    if(status.startsWith('attempt')) stCls = 'st-attempt';
     else if(status === 'running') stCls = 'st-running';
     else if(status === 'joined') stCls = 'st-joined';
     else if(status === 'stopped') stCls = 'st-stopped';
@@ -1956,10 +1825,9 @@ async function loadAccounts(){
     tr.innerHTML = `
       <td><b>${a.uid}</b></td>
       <td><span class="status-badge ${stCls}">${status}</span></td>
-      <td style="color:#00c3ff">${st.current_map || '—'}</td>
       <td>${st.entity_id || '—'}</td>
       <td>${st.matches_started || 0}</td>
-      <td><b style="color:#00ff88">${st.matches_finished || 0}</b></td>
+      <td>${st.matches_finished || 0}</td>
       <td>
         <button class="btn btn-green btn-sm" onclick="accAction('${a.uid}','start')">▶</button>
         <button class="btn btn-red btn-sm" onclick="accAction('${a.uid}','stop')">⏹</button>
@@ -2007,34 +1875,22 @@ async function clearLogs(){
   toast('Logs cleared', 'ok');
 }
 
-async function saveSettings(silent=false){
-  const pending = document.getElementById('set-map-input').value.trim();
-  if(pending){
-    for(const p of pending.split(/[\s,;]+/).map(s=>s.trim()).filter(Boolean)){
-      if(!mapCodes.includes(p)) mapCodes.push(p);
-    }
-    document.getElementById('set-map-input').value = '';
-    renderMapChips();
-  }
+async function saveSettings(){
   const body = {
-    map_codes: mapCodes,
-    map_code: mapCodes.join(','),
-    rejoin_delay: Math.max(0, parseFloat(document.getElementById('set-delay').value) || 0),
-    max_matches: Math.max(0, parseInt(document.getElementById('set-max').value) || 0),
-    lifetime: Math.max(10, parseFloat(document.getElementById('set-lifetime').value) || 600),
+    map_code: document.getElementById('set-map').value,
+    rejoin_delay: parseFloat(document.getElementById('set-delay').value) || 3,
+    max_matches: parseInt(document.getElementById('set-max').value) || 600,
+    lifetime: parseFloat(document.getElementById('set-lifetime').value) || 600,
   };
   const j = await api('/api/settings', {
     method:'POST', headers:{'Content-Type':'application/json'},
     body: JSON.stringify(body)
   });
-  if(j.ok){
-    if(!silent) toast('Settings saved', 'ok');
-    loadStats();
-  } else toast('Save failed', 'err');
+  if(j.ok) toast('Settings saved', 'ok');
+  else toast('Save failed', 'err');
 }
 
 async function startAll(){
-  await saveSettings(true);
   const j = await api('/api/start_all', {method:'POST'});
   if(j.ok) toast('Starting all accounts', 'ok');
   else toast('Start failed', 'err');
@@ -2046,7 +1902,6 @@ async function stopAll(){
 }
 
 async function restartAll(){
-  await saveSettings(true);
   const j = await api('/api/restart_all', {method:'POST'});
   if(j.ok) toast('Restarting all accounts', 'ok');
 }
@@ -2077,10 +1932,7 @@ async function accAction(uid, action){
   if(action === 'delete'){
     if(!confirm('Delete ' + uid + '?')) return;
   }
-  if(action === 'start' || action === 'restart'){
-    await saveSettings(true);
-  }
-  const j = await api('/api/account/' + encodeURIComponent(uid) + '/' + action, {method:'POST'});
+  const j = await api('/api/account/' + uid + '/' + action, {method:'POST'});
   if(j.ok) toast(action + ' → ' + uid, 'ok');
   else toast(j.error || 'Action failed', 'err');
   loadAccounts(); loadStats();
@@ -2107,6 +1959,7 @@ async function uploadFileObj(file){
   try{
     data = JSON.parse(text);
   }catch(e){
+    // Try to parse lines "uid:password"
     const lines = text.split(/\r?\n/).filter(x => x.trim());
     data = lines.map(l => {
       const parts = l.split(/[:,\s|]+/);
@@ -2128,11 +1981,12 @@ async function uploadFileObj(file){
   } else toast(j.error || 'Upload failed', 'err');
 }
 
-setInterval(loadStats, 1500);
-setInterval(loadAccounts, 2000);
-setInterval(loadLogs, 1200);
+// Auto-refresh loops
+setInterval(loadStats, 2000);
+setInterval(loadAccounts, 3000);
+setInterval(loadLogs, 1500);
 
-loadSettings(); loadStats(); loadAccounts(); loadLogs();
+loadStats(); loadAccounts(); loadLogs();
 </script>
 </body>
 </html>
@@ -2209,21 +2063,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
         if path == "/api/settings":
             body = self._read_json()
-            if "map_codes" in body or "map_code" in body:
-                codes = parse_map_codes_list(
-                    raw_codes=body.get("map_codes"),
-                    raw_text=body.get("map_code", ""),
-                )
-                SETTINGS["map_codes"] = codes
-                SETTINGS["map_code"] = ",".join(codes)
-                _MAP_CACHE.clear()
-            for k in ("rejoin_delay", "max_matches", "lifetime"):
+            for k in ("map_code", "rejoin_delay", "max_matches", "lifetime"):
                 if k in body:
-                    try:
-                        val = float(body[k])
-                        SETTINGS[k] = int(val) if k == "max_matches" else val
-                    except Exception:
-                        pass
+                    SETTINGS[k] = body[k]
             self._json({"ok": True, **SETTINGS})
             return
 
@@ -2279,7 +2121,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if len(parts) < 5:
                 self._json({"ok": False, "error": "bad path"}, 400)
                 return
-            uid = unquote(parts[3])
+            uid = parts[3]
             action = parts[4]
             self._handle_account_action(uid, action)
             return
@@ -2336,38 +2178,33 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def _start_one(self, uid, pwd):
         if uid in ACCOUNT_TASKS and not ACCOUNT_TASKS[uid].done():
-            info(f"[{uid}] Already running")
+            info(f"[{uid}] already running")
             return
-        SETTINGS["running"] = True
         runner = AccountRunner(uid, pwd)
-        ACCOUNT_RUNNERS[uid] = runner
-        ACCOUNT_TASKS[uid] = asyncio.run_coroutine_threadsafe(
+        ACCOUNT_TASKS[uid] = runner.task = asyncio.run_coroutine_threadsafe(
             runner.run(), MAIN_LOOP)
+        ok(f"[{uid}] started")
 
     def _stop_one(self, uid):
-        runner = ACCOUNT_RUNNERS.pop(uid, None)
-        if runner:
-            MAIN_LOOP.call_soon_threadsafe(runner.stop.set)
         fut = ACCOUNT_TASKS.pop(uid, None)
         if fut and not fut.done():
             MAIN_LOOP.call_soon_threadsafe(fut.cancel)
+            info(f"[{uid}] stopped")
         st = ACCOUNT_STATE.get(uid)
         if st:
             st["status"] = "stopped"
-            st["active_sessions"] = 0
 
     def _start_all(self):
         accs = load_accounts()
         SETTINGS["running"] = True
         for a in accs:
             self._start_one(a["uid"], a["password"])
-        ok(f"Started {len(accs)} account(s) | Maps: {', '.join(c or 'Q07D64' for c in get_active_map_codes())}")
+        info(f"started {len(accs)} accounts")
 
     def _stop_all(self):
         SETTINGS["running"] = False
-        for uid in list(set(ACCOUNT_TASKS.keys()) | set(ACCOUNT_RUNNERS.keys())):
+        for uid in list(ACCOUNT_TASKS.keys()):
             self._stop_one(uid)
-        info("All accounts stopped")
 
     def _restart_all(self):
         self._stop_all()
@@ -2381,7 +2218,7 @@ def start_web_server(port=5000):
     server = ThreadingHTTPServer(("0.0.0.0", port), DashboardHandler)
     ok(f"Dashboard → http://localhost:{port}")
     print(f"\n{'='*70}\n  🌐 DASHBOARD LIVE: http://localhost:{port}\n"
-          f"  POWERED BY FREXY CRAFLAND UDP\n{'='*70}\n")
+          f"  POWERED BY TBX\n{'='*70}\n")
     threading.Timer(1.5, lambda: webbrowser.open(f"http://localhost:{port}")).start()
     server.serve_forever()
 
@@ -2392,7 +2229,7 @@ def start_loop_thread(loop):
 def main():
     global MAIN_LOOP, STOP_EVENT
     print("=" * 70)
-    print("  FREXY CRAFLAND UDP  —  POWERED BY FREXY CRAFLAND UDP")
+    print("  FF BULK LAUNCHER  —  POWERED BY TBX")
     print("=" * 70)
     MAIN_LOOP = asyncio.new_event_loop()
     STOP_EVENT = threading.Event()
