@@ -1,5 +1,3 @@
---- START OF FILE app.py ---
-
 """
 FREXY CRAFLAND UDP — ALL IN ONE (Multi.py)
 Web Dashboard + Account Manager + Live Logs + Match Engine
