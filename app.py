@@ -1,7 +1,6 @@
 """
-FREXY CRAFLAND UDP — ALL IN ONE (Multi.py)
+FREXY CRAFLAND UDP — ALL IN ONE (app.py)
 Web Dashboard + Account Manager + Live Logs + Match Engine
-POWERED BY FREXY CRAFLAND UDP
 """
 
 import asyncio
@@ -13,7 +12,6 @@ import socket
 import struct
 import time
 import threading
-import webbrowser
 from collections import deque
 from datetime import datetime
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -41,12 +39,12 @@ CLIENT_VERSION  = "2.133.11"
 RELEASE_VERSION = "OB55"
 REGION          = "BD"
 
-CONNECT_TIMEOUT = 15
-PRELOAD_WAIT    = 10
+CONNECT_TIMEOUT = 20
+PRELOAD_WAIT    = 15
 MATCH_WAIT      = 45
 TCP_HEARTBEAT   = 1.0
 
-ENTITY_WAIT     = 15
+ENTITY_WAIT     = 20
 PING_INTERVAL   = 1.0
 MATCH_LIFETIME  = 600.0
 IDLE_INTERVAL   = 1.0
@@ -120,25 +118,24 @@ ACCOUNTS_FILE = "accounts.json"
 LOG_BUFFER = deque(maxlen=1500)
 LOG_LOCK = threading.Lock()
 STATS_LOCK = threading.Lock()
+RUNNER_LOCK = threading.Lock()
+LOGIN_LOCK = threading.Lock()
+LOGIN_COOLDOWN_UNTIL = 0.0
+LAST_LOGIN_AT = 0.0
+LAST_COOLDOWN_LOG = 0.0
+SESSION_CACHE = {}
 
 STATS = {
-    "total": 0,
-    "active": 0,
-    "joined": 0,
-    "offline": 0,
-    "running": 0,
-    "finished": 0,
-    "failed": 0,
-    "attempts": 0,
-    "max_matches": 0,   # 0 = Unlimited
+    "total": 0, "active": 0, "joined": 0, "offline": 0,
+    "running": 0, "finished": 0, "failed": 0, "attempts": 0, "max_matches": 0,
 }
 
-ACCOUNT_STATE = {}   # uid -> {"status": ..., "entity": ..., "matches": ...}
+ACCOUNT_STATE = {}
 SETTINGS = {
     "map_code": "",
-    "map_codes": [],    # Multiple map codes support
-    "rejoin_delay": 0.1,
-    "max_matches": 0,   # 0 = Unlimited
+    "map_codes": [],
+    "rejoin_delay": 0.2,
+    "max_matches": 0,
     "lifetime": 600.0,
     "running": False,
 }
@@ -149,43 +146,31 @@ ACCOUNT_TASKS = {}
 ACCOUNT_RUNNERS = {}
 _MAP_CACHE = {}
 
-# ═══════════════════════════════════════════════════════════════════════
-#  LOGGING
-# ═══════════════════════════════════════════════════════════════════════
-def _ts():
-    return time.strftime("%H:%M:%S")
-
+def _ts(): return time.strftime("%H:%M:%S")
 def _push_log(level, msg):
     line = f"[{_ts()}] [{level}] {msg}"
     with LOG_LOCK:
         LOG_BUFFER.append(line)
     print(line, flush=True)
 
-def hdr(t): _push_log("HDR", f"══════ {t} ══════")
-def ok(m):  _push_log("OK",  m)
-def info(m):_push_log("i",   m)
-def warn(m):_push_log("!",   m)
-def err(m): _push_log("-",   m)
+def ok(m):   _push_log("OK", m)
+def info(m): _push_log("i",  m)
+def warn(m): _push_log("!",  m)
+def err(m):  _push_log("-",  m)
 
 # ═══════════════════════════════════════════════════════════════════════
 #  MAP CODE
 # ═══════════════════════════════════════════════════════════════════════
 def parse_map_code(code: str):
     code = (code or "").strip()
-    if not code:
-        return None, False
-    if code.startswith("#"):
-        code = code[1:]
-    up = code.upper()
-    if up.startswith("FREEFIRE"):
-        map_id = code[len("FREEFIRE"):]
-        if "/" in map_id:
-            map_id = map_id.split("/", 1)[0]
-        return map_id, True
-    if len(code) == 36:
-        return code, True
-    if len(code) == 6:
-        return code, False
+    if not code: return None, False
+    if code.startswith("#"): code = code[1:]
+    if code.upper().startswith("FREEFIRE"):
+        mid = code[len("FREEFIRE"):]
+        if "/" in mid: mid = mid.split("/", 1)[0]
+        return mid, True
+    if len(code) == 36: return code, True
+    if len(code) == 6:  return code, False
     raise ValueError(f"unrecognised map code: {code!r}")
 
 def build_match_start(map_code: str = "") -> bytes:
@@ -193,41 +178,26 @@ def build_match_start(map_code: str = "") -> bytes:
     if map_id is None:
         return bytes.fromhex(MATCH_START_HEX_STANDARD)
     if is_craftland:
-        if len(map_id) != 36:
-            raise ValueError(f"Craftland ID must be 36 chars, got {len(map_id)}")
-        template = MATCH_START_HEX_CRAFTLAND
-        old_short_hex = CRAFTLAND_DEFAULT_ID.encode().hex()
-        template = template.replace(old_short_hex, map_id.encode().hex())
-        old_full_hex = f"#FREEFIRE{CRAFTLAND_DEFAULT_ID}/1".encode().hex()
-        new_full_hex = f"#FREEFIRE{map_id}/1".encode().hex()
-        template = template.replace(old_full_hex, new_full_hex)
-        return bytes.fromhex(template)
-    if len(map_id) != 6:
-        raise ValueError(f"BR code must be 6 chars, got {len(map_id)}")
-    template = MATCH_START_HEX_STANDARD
-    template = template.replace(
-        STANDARD_DEFAULT_CODE.encode().hex(), map_id.encode().hex())
-    return bytes.fromhex(template)
+        if len(map_id) != 36: raise ValueError(f"Craftland ID must be 36 chars")
+        t = MATCH_START_HEX_CRAFTLAND
+        t = t.replace(CRAFTLAND_DEFAULT_ID.encode().hex(), map_id.encode().hex())
+        t = t.replace(f"#FREEFIRE{CRAFTLAND_DEFAULT_ID}/1".encode().hex(),
+                      f"#FREEFIRE{map_id}/1".encode().hex())
+        return bytes.fromhex(t)
+    if len(map_id) != 6: raise ValueError(f"BR code must be 6 chars")
+    return bytes.fromhex(MATCH_START_HEX_STANDARD.replace(
+        STANDARD_DEFAULT_CODE.encode().hex(), map_id.encode().hex()))
 
 def parse_map_codes_list(raw_codes=None, raw_text="") -> list:
     items = []
     if isinstance(raw_codes, list):
-        for c in raw_codes:
-            s = str(c).strip()
-            if s:
-                items.append(s)
+        items.extend(str(c).strip() for c in raw_codes if str(c).strip())
     if raw_text:
-        for part in re.split(r"[\s,;]+", str(raw_text).strip()):
-            p = part.strip()
-            if p:
-                items.append(p)
-    # Deduplicate preserving order
-    seen = set()
-    out = []
+        items.extend(p.strip() for p in re.split(r"[\s,;]+", str(raw_text).strip()) if p.strip())
+    seen, out = set(), []
     for c in items:
         if c not in seen:
-            seen.add(c)
-            out.append(c)
+            seen.add(c); out.append(c)
     return out
 
 def get_active_map_codes() -> list:
@@ -236,22 +206,31 @@ def get_active_map_codes() -> list:
         codes = parse_map_codes_list(raw_text=SETTINGS["map_code"])
     return codes if codes else [""]
 
+def phase1_build_match_start(map_code: str) -> bytes:
+    k = (map_code or "").strip()
+    if k in _MAP_CACHE:
+        return _MAP_CACHE[k]
+    map_id, is_craftland = parse_map_code(k)
+    raw = build_match_start(k)
+    if map_id and map_id.encode() not in raw:
+        raise RuntimeError("map code not found in MATCH-START")
+    if is_craftland and map_id and f"#FREEFIRE{map_id}".encode() not in raw:
+        raise RuntimeError("full form not found")
+    _MAP_CACHE[k] = raw
+    return raw
+
 # ═══════════════════════════════════════════════════════════════════════
-#  AES / CRC7 / TEA
+#  CRYPTO & PROTOBUF
 # ═══════════════════════════════════════════════════════════════════════
 def aes_enc(data, key=AES_KEY, iv=AES_IV):
     return AES.new(key, AES.MODE_CBC, iv).encrypt(pad(data, AES.block_size))
 
 def aes_dec(data, key=AES_KEY, iv=AES_IV):
-    if not data or len(data) % 16:
-        return None
+    if not data or len(data) % 16: return None
     try:
-        try:
-            return unpad(AES.new(key, AES.MODE_CBC, iv).decrypt(data), 16)
-        except ValueError:
-            return AES.new(key, AES.MODE_CBC, iv).decrypt(data)
-    except Exception:
-        return None
+        try: return unpad(AES.new(key, AES.MODE_CBC, iv).decrypt(data), 16)
+        except ValueError: return AES.new(key, AES.MODE_CBC, iv).decrypt(data)
+    except Exception: return None
 
 _CRC7_TABLE = bytes([
     0,9,18,27,36,45,54,63,72,65,90,83,108,101,126,119,25,16,11,2,61,52,47,38,
@@ -270,38 +249,29 @@ _CRC7_TABLE = bytes([
 
 def crc7(buf, c=0):
     c &= 0x7F
-    for b in buf:
-        c = _CRC7_TABLE[((2 * c) ^ b) & 0xFF] & 0x7F
+    for b in buf: c = _CRC7_TABLE[((2 * c) ^ b) & 0xFF] & 0x7F
     return c
 
 _M, _DELTA, _ROUNDS = 0xFFFFFFFF, 0x9E3779B9, 16
-
 def _tea_enc(v0, v1, k):
     s = 0
     for _ in range(_ROUNDS):
         s = (s + _DELTA) & _M
-        v0 = (v0 + ((((v1 << 4) + k[0]) & _M) ^ ((v1 + s) & _M)
-                   ^ ((v1 >> 5) + k[1]))) & _M
-        v1 = (v1 + ((((v0 << 4) + k[2]) & _M) ^ ((v0 + s) & _M)
-                   ^ ((v0 >> 5) + k[3]))) & _M
+        v0 = (v0 + ((((v1 << 4) + k[0]) & _M) ^ ((v1 + s) & _M) ^ ((v1 >> 5) + k[1]))) & _M
+        v1 = (v1 + ((((v0 << 4) + k[2]) & _M) ^ ((v0 + s) & _M) ^ ((v0 >> 5) + k[3]))) & _M
     return v0, v1
 
 def _tea_dec(v0, v1, k):
     s = (_DELTA * _ROUNDS) & _M
     for _ in range(_ROUNDS):
-        v1 = (v1 - ((((v0 << 4) + k[2]) & _M) ^ ((v0 + s) & _M)
-                   ^ ((v0 >> 5) + k[3]))) & _M
-        v0 = (v0 - ((((v1 << 4) + k[0]) & _M) ^ ((v1 + s) & _M)
-                   ^ ((v1 >> 5) + k[1]))) & _M
+        v1 = (v1 - ((((v0 << 4) + k[2]) & _M) ^ ((v0 + s) & _M) ^ ((v0 >> 5) + k[3]))) & _M
+        v0 = (v0 - ((((v1 << 4) + k[0]) & _M) ^ ((v1 + s) & _M) ^ ((v1 >> 5) + k[1]))) & _M
         s = (s - _DELTA) & _M
     return v0, v1
 
-def _udp_pad(c):
-    p = (8 - (len(c) + 10) % 8) % 8
-    return bytes([p]) + bytes(p + 2) + c + bytes(7)
-
 def udp_enc(content, key):
-    padded = _udp_pad(content)
+    p = (8 - (len(content) + 10) % 8) % 8
+    padded = bytes([p]) + bytes(p + 2) + content + bytes(7)
     k = struct.unpack("<4I", key)
     out = bytearray(len(padded))
     pc = pi = bytes(8)
@@ -309,13 +279,11 @@ def udp_enc(content, key):
         d = bytes(a ^ b for a, b in zip(padded[i:i+8], pc))
         x = struct.pack("<2I", *_tea_enc(*struct.unpack("<2I", d), k))
         c = bytes(a ^ b for a, b in zip(x, pi))
-        out[i:i+8] = c
-        pc, pi = c, d
+        out[i:i+8] = c; pc, pi = c, d
     return bytes(out)
 
 def udp_dec(body, key):
-    if not body or len(body) % 8:
-        return b""
+    if not body or len(body) % 8: return b""
     k = struct.unpack("<4I", key)
     out = bytearray(len(body))
     pc = pi = bytes(8)
@@ -327,30 +295,18 @@ def udp_dec(body, key):
     return bytes(out)
 
 def strip_tea_pad(pl):
-    if len(pl) < 10:
-        return pl
-    p = pl[0]
-    start = p + 3
-    end = len(pl) - 7
-    if start >= end:
-        return b""
-    return pl[start:end]
+    if len(pl) < 10: return pl
+    start, end = pl[0] + 3, len(pl) - 7
+    return b"" if start >= end else pl[start:end]
 
-# ═══════════════════════════════════════════════════════════════════════
-#  PROTOBUF
-# ═══════════════════════════════════════════════════════════════════════
 def _wv(v):
-    if v < 0:
-        v &= (1 << 64) - 1
+    if v < 0: v &= (1 << 64) - 1
     out = bytearray()
     while True:
-        b = v & 0x7F
-        v >>= 7
-        if v:
-            b |= 0x80
+        b = v & 0x7F; v >>= 7
+        if v: b |= 0x80
         out.append(b)
-        if not v:
-            break
+        if not v: break
     return bytes(out)
 
 def _fv(n, v): return _wv((n << 3) | 0) + _wv(int(v))
@@ -371,10 +327,8 @@ def _serialize(d):
 def _rv(buf, off):
     r, s = 0, 0
     while True:
-        b = buf[off]; off += 1
-        r |= (b & 0x7F) << s
-        if not (b & 0x80):
-            return r, off
+        b = buf[off]; off += 1; r |= (b & 0x7F) << s
+        if not (b & 0x80): return r, off
         s += 7
 
 def _dec_len(raw, depth):
@@ -384,10 +338,8 @@ def _dec_len(raw, depth):
     if depth < 6 and len(raw) >= 2:
         try:
             sub, used = _parse(raw, depth + 1)
-            if used == len(raw) and sub:
-                return sub
-        except Exception:
-            pass
+            if used == len(raw) and sub: return sub
+        except Exception: pass
     try: return raw.decode("utf-8")
     except Exception: return raw
 
@@ -403,8 +355,7 @@ def _parse(buf, depth=0):
             elif w == 1: v = buf[off:off+8]; off += 8
             elif w == 2:
                 ln, off = _rv(buf, off)
-                chunk = buf[off:off+ln]; off += ln
-                v = _dec_len(chunk, depth)
+                v = _dec_len(buf[off:off+ln], depth); off += ln
             elif w == 5: v = buf[off:off+4]; off += 4
             else: break
         except Exception: break
@@ -420,9 +371,7 @@ def parse_proto(b):
 
 def _first(d, k, dflt=None):
     v = d.get(k, dflt)
-    if isinstance(v, list):
-        v = v[0] if v else dflt
-    return v
+    return (v[0] if v else dflt) if isinstance(v, list) else v
 
 def to_int(v, dflt=0):
     if isinstance(v, int): return v
@@ -439,16 +388,14 @@ def to_str(v, dflt=""):
     return v if isinstance(v, str) else str(v)
 
 # ═══════════════════════════════════════════════════════════════════════
-#  UDP FRAMING
+#  UDP FRAMING & PACKETS
 # ═══════════════════════════════════════════════════════════════════════
-def non_reliable(mask):
-    return "".join(c for c in mask if c != "2")
+def non_reliable(mask): return "".join(c for c in mask if c != "2")
 
 def build_pkt(cmd, content, key, mask, *, reliable=True, order_id=0,
               send_option=1, flags=1, msg_key=None, extra=b""):
     k0 = key[0]
-    if extra:
-        flags |= 4
+    if extra: flags |= 4
     layout = [int(c) for c in (mask if reliable else non_reliable(mask))]
     body = udp_enc(content, key) if flags & 1 else content
     values = {0: send_option, 1: cmd, 2: order_id, 3: flags, 4: len(body)}
@@ -462,225 +409,94 @@ def build_pkt(cmd, content, key, mask, *, reliable=True, order_id=0,
     return bytes([mk, crc7(rest)]) + rest
 
 def decode_header(pkt, key, mask):
-    if len(pkt) < 8:
-        return None
-    k0 = key[0]
-    v80 = ((k0 << 8) | k0) & 0xFFFF
+    if len(pkt) < 8: return None
+    k0 = key[0]; v80 = ((k0 << 8) | k0) & 0xFFFF
     crc_ok = (pkt[1] & 0x7F) == crc7(pkt[2:])
     for m in (mask, non_reliable(mask)):
         off, f, valid = 2, {}, True
         for ch in m:
             c = int(ch); n = FIELD_SIZES[c]
-            if off + n > len(pkt):
-                valid = False; break
-            if n == 1:
-                f[FIELD_NAMES[c]] = pkt[off] ^ k0
-            else:
-                f[FIELD_NAMES[c]] = ((pkt[off] | (pkt[off+1] << 8))
-                                     ^ v80) & 0xFFFF
+            if off + n > len(pkt): valid = False; break
+            f[FIELD_NAMES[c]] = (pkt[off] ^ k0) if n == 1 else (((pkt[off] | (pkt[off+1] << 8)) ^ v80) & 0xFFFF)
             off += n
-        if not valid:
-            continue
-        if f["flags"] > 7 or f["sendOption"] > 7:
-            continue
+        if not valid or f["flags"] > 7 or f["sendOption"] > 7: continue
         extra = 3 if f["flags"] & 4 else 0
-        if f["length"] != len(pkt) - off - extra:
-            continue
-        return {"mask": m, "header_len": off, "extra": extra,
-                "crc_ok": crc_ok, "msg_key": pkt[0], "orderId": None, **f}
+        if f["length"] != len(pkt) - off - extra: continue
+        return {"mask": m, "header_len": off, "extra": extra, "crc_ok": crc_ok,
+                "msg_key": pkt[0], "orderId": None, **f}
     return None
 
-# ═══════════════════════════════════════════════════════════════════════
-#  PACKET BUILDERS
-# ═══════════════════════════════════════════════════════════════════════
-def pkt_hello(player_id, suffix, key, mask):
-    data = f"{player_id}_{suffix}".encode()
-    data = data.ljust(16, b"\x00")[:16]
-    body = b"\x10\x00\x00\x00" + data + b"\x00" * 10
-    return build_pkt(1, body, key, mask, reliable=True, order_id=0,
-                     send_option=1, flags=1, msg_key=0x5E)
+def pkt_hello(pid, suffix, key, mask):
+    data = f"{pid}_{suffix}".encode().ljust(16, b"\x00")[:16]
+    return build_pkt(1, b"\x10\x00\x00\x00" + data + b"\x00"*10, key, mask,
+                     reliable=True, order_id=0, send_option=1, flags=1, msg_key=0x5E)
 
 def pkt_ack(acked, key, mask, msg_key=0x68):
-    body = struct.pack("<H", acked & 0xFFFF)
-    return build_pkt(2, body, key, mask, reliable=False, order_id=0,
-                     send_option=0, flags=1, msg_key=msg_key)
+    return build_pkt(2, struct.pack("<H", acked & 0xFFFF), key, mask,
+                     reliable=False, order_id=0, send_option=0, flags=1, msg_key=msg_key)
 
-def pkt_auth3043(seq, account_id, match_id, key, mask, order_id, msg_key):
-    body = bytes([seq & 0xFF]) + _wv(account_id) + _wv(match_id)
-    return build_pkt(3043, body, key, mask, reliable=True, order_id=order_id,
-                     send_option=2, flags=1, msg_key=msg_key)
-
-def _build_auth448(acc, mid, rc, rn):
-    o = bytearray()
-    o += _wv(acc) + _wv(mid)
-    o += bytes([0x01, 0x35])
-    o += _wv(mid)
-    o += bytes.fromhex("1900e907000000000102020101")
-    o += _wv((len(b"IN") << 1)) + b"IN"
-    o += bytes.fromhex("0002030001000004")
-    o += _wv((len(CLIENT_VERSION) << 1)) + CLIENT_VERSION.encode()
-    o += _wv((len(UDP_DEVICE_ID) << 1)) + UDP_DEVICE_ID.encode()
-    o += b"\x00" * 8
-    o += _wv((len(rc) << 1)) + rc.encode()
-    o += _wv((len(rn) << 1)) + rn.encode()
-    o += bytes.fromhex(
-        "000000000000000000000100000000000100000000000c00a0c5c7d7ebe598df110200")
-    o += _wv((len(UDP_CLIENT_IP) << 1)) + UDP_CLIENT_IP.encode()
-    o += _wv((len(UDP_DEVICE_HASH) << 1)) + UDP_DEVICE_HASH.encode()
-    o += b"\x00"
-    return bytes(o)
+def pkt_auth3043(seq, acc, mid, key, mask, order_id, msg_key):
+    return build_pkt(3043, bytes([seq & 0xFF]) + _wv(acc) + _wv(mid), key, mask,
+                     reliable=True, order_id=order_id, send_option=2, flags=1, msg_key=msg_key)
 
 def pkt_auth448(acc, mid, rc, rn, key, mask, order_id=2, msg_key=0x60):
-    body = _build_auth448(acc, mid, rc, rn)
-    return build_pkt(448, body, key, mask, reliable=True, order_id=order_id,
+    o = bytearray(_wv(acc) + _wv(mid) + bytes([0x01, 0x35]) + _wv(mid))
+    o += bytes.fromhex("1900e907000000000102020101")
+    o += _wv(4) + b"IN" + bytes.fromhex("0002030001000004")
+    o += _wv(len(CLIENT_VERSION) << 1) + CLIENT_VERSION.encode()
+    o += _wv(len(UDP_DEVICE_ID) << 1) + UDP_DEVICE_ID.encode() + b"\x00"*8
+    o += _wv(len(rc) << 1) + rc.encode() + _wv(len(rn) << 1) + rn.encode()
+    o += bytes.fromhex("000000000000000000000100000000000100000000000c00a0c5c7d7ebe598df110200")
+    o += _wv(len(UDP_CLIENT_IP) << 1) + UDP_CLIENT_IP.encode()
+    o += _wv(len(UDP_DEVICE_HASH) << 1) + UDP_DEVICE_HASH.encode() + b"\x00"
+    return build_pkt(448, bytes(o), key, mask, reliable=True, order_id=order_id,
                      send_option=2, flags=1, msg_key=msg_key)
 
-def pkt_ping(tick, key, mask, msg_key=None):
-    if msg_key is None:
-        msg_key = PING_MSG_KEYS[secrets.randbelow(len(PING_MSG_KEYS))]
-    body = _wv(tick & 0xFFFFFFFF) + b"\x00\x00\x00"
-    return build_pkt(3, body, key, mask, reliable=False, order_id=0,
-                     send_option=0, flags=0, msg_key=msg_key)
+def pkt_ping(tick, key, mask):
+    mk = PING_MSG_KEYS[secrets.randbelow(len(PING_MSG_KEYS))]
+    return build_pkt(3, _wv(tick & 0xFFFFFFFF) + b"\x00\x00\x00", key, mask,
+                     reliable=False, order_id=0, send_option=0, flags=0, msg_key=mk)
 
-def pkt_idle(key, mask, msg_key=0x64):
-    body = struct.pack("<I", int(time.time() * 1000) & 0xFFFFFFFF) + b"\x00" * 4
-    return build_pkt(4, body, key, mask, reliable=False, order_id=0,
-                     send_option=0, flags=1, msg_key=msg_key)
+def pkt_idle(key, mask):
+    return build_pkt(4, struct.pack("<I", int(time.time()*1000) & 0xFFFFFFFF) + b"\x00"*4,
+                     key, mask, reliable=False, order_id=0, send_option=0, flags=1, msg_key=0x64)
 
-# ═══════════════════════════════════════════════════════════════════════
-#  PLAYER SYNC PARSER
-# ═══════════════════════════════════════════════════════════════════════
 def parse_player_sync(plain):
-    if not plain:
-        return 0, 0, (0.0, 0.0, 0.0)
-    def _pos_from_bytes(b):
-        if isinstance(b, (bytes, bytearray)) and len(b) >= 12:
-            return struct.unpack("<fff", b[:12])
-        return None
-    def _pos_from_nested(b):
-        if not isinstance(b, (bytes, bytearray)):
-            return None
-        try:
-            pn, _ = _parse(b, 0)
-            def _f(v):
-                if isinstance(v, list):
-                    v = v[0] if v else b""
-                if isinstance(v, (bytes, bytearray)) and len(v) >= 4:
-                    return struct.unpack("<f", v[:4])[0]
-                return 0.0
-            return (_f(pn.get(1)), _f(pn.get(2)), _f(pn.get(3)))
-        except Exception:
-            return None
+    if not plain: return 0, 0, (0.0, 0.0, 0.0)
     try:
         node, _ = _parse(plain, 0)
         if isinstance(node, dict) and node:
-            def g(f):
-                v = node.get(f)
-                if isinstance(v, list):
-                    return v[0] if v else None
-                return v
-            eid, aid, pos_raw = g(1), g(2), g(3)
+            eid = _first(node, 1)
             if isinstance(eid, int) and 0 < eid < 10_000_000:
-                pos = (_pos_from_bytes(pos_raw) or _pos_from_nested(pos_raw)
-                       or (0.0, 0.0, 0.0))
-                return (int(eid),
-                        int(aid if isinstance(aid, int) else 0), pos)
-    except Exception:
-        pass
-    if len(plain) >= 24:
-        try:
-            eid, aid, x, y, z, _st = struct.unpack("<IIfffI", plain[:24])
-            if 0 < eid < 10_000_000:
-                return int(eid), int(aid), (x, y, z)
-        except Exception:
-            pass
+                return int(eid), int(_first(node, 2) or 0), (0.0, 0.0, 0.0)
+    except Exception: pass
     if len(plain) >= 8:
         try:
             eid, aid = struct.unpack("<II", plain[:8])
-            if 0 < eid < 10_000_000:
-                return int(eid), int(aid), (0.0, 0.0, 0.0)
-        except Exception:
-            pass
+            if 0 < eid < 10_000_000: return int(eid), int(aid), (0.0, 0.0, 0.0)
+        except Exception: pass
     return 0, 0, (0.0, 0.0, 0.0)
-
-# ═══════════════════════════════════════════════════════════════════════
-#  UDP FINDER
-# ═══════════════════════════════════════════════════════════════════════
-_IP_PORT_RE = re.compile(rb"(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}):(\d{1,5})")
-
-def _valid_ip_port(host, port):
-    try:
-        parts = host.split(".")
-        if len(parts) != 4:
-            return False
-        if not all(0 <= int(p) <= 255 for p in parts):
-            return False
-        n = int(port)
-        if not (1 <= n <= 65535):
-            return False
-        if parts[0] in ("0", "127") and parts[3] == "1":
-            return False
-        return True
-    except Exception:
-        return False
-
-def find_udp_server(tree, depth=0, _seen=None):
-    if _seen is None:
-        _seen = set()
-    if id(tree) in _seen:
-        return None
-    _seen.add(id(tree))
-    if depth > 10:
-        return None
-    if isinstance(tree, dict):
-        for v in tree.values():
-            if isinstance(v, str):
-                h, s, p = v.partition(":")
-                if s and _valid_ip_port(h, p):
-                    return v
-            r = find_udp_server(v, depth + 1, _seen)
-            if r:
-                return r
-    elif isinstance(tree, list):
-        for item in tree:
-            r = find_udp_server(item, depth + 1, _seen)
-            if r:
-                return r
-    elif isinstance(tree, (bytes, bytearray)):
-        m = _IP_PORT_RE.search(bytes(tree))
-        if m:
-            h = m.group(1).decode()
-            p = m.group(2).decode()
-            if _valid_ip_port(h, p):
-                return f"{h}:{p}"
-        sub = parse_proto(bytes(tree))
-        if sub:
-            return find_udp_server(sub, depth + 1, _seen)
-    return None
 
 def _resolve_mask(raw):
     if raw and len(raw) >= 5:
-        cand = raw[-5:]
-        if sorted(cand) == list("01234"):
-            return cand
+        c = raw[-5:]
+        if sorted(c) == list("01234"): return c
     return DEFAULT_MASK
 
 # ═══════════════════════════════════════════════════════════════════════
-#  LOGIN CHAIN
+#  LOGIN CHAIN (RATE-LIMIT SAFE + SESSION CACHE)
 # ═══════════════════════════════════════════════════════════════════════
+class RateLimitError(RuntimeError):
+    pass
+
 async def resolve_host(h):
-    if not h:
-        return h
+    if not h: return h
     p = h.split(".")
-    if len(p) == 4 and all(x.isdigit() and 0 <= int(x) <= 255 for x in p):
-        return h
+    if len(p) == 4 and all(x.isdigit() and 0 <= int(x) <= 255 for x in p): return h
     try:
-        inf = await asyncio.get_running_loop().getaddrinfo(
-            h, None, family=socket.AF_INET)
-        if inf:
-            return inf[0][4][0]
-    except Exception:
-        pass
+        inf = await asyncio.get_running_loop().getaddrinfo(h, None, family=socket.AF_INET)
+        if inf: return inf[0][4][0]
+    except Exception: pass
     return h
 
 def _oauth(uid, pwd):
@@ -690,11 +506,12 @@ def _oauth(uid, pwd):
         "Connection": "close",
     }, data={
         "uid": uid, "password": pwd, "response_type": "token",
-        "client_type": "2", "client_secret": CLIENT_SECRET,
-        "client_id": APP_ID,
+        "client_type": "2", "client_secret": CLIENT_SECRET, "client_id": APP_ID,
     }, timeout=20, verify=False)
+    if r.status_code == 429 or "too_many_requests" in r.text:
+        raise RateLimitError("OAuth HTTP 429 (rate limited)")
     if r.status_code != 200:
-        raise RuntimeError(f"OAuth HTTP {r.status_code}: {r.text[:200]}")
+        raise RuntimeError(f"OAuth HTTP {r.status_code}")
     j = r.json()
     oid, at = j.get("open_id"), j.get("access_token")
     if not oid or not at:
@@ -702,59 +519,49 @@ def _oauth(uid, pwd):
     return oid, at
 
 def _build_major(open_id, at, platform="4"):
-    now = str(datetime.now())[:-7]
     return _serialize({
-        3: now, 4: "free fire", 5: 1, 7: CLIENT_VERSION,
-        8: "Android OS 10 / API-29", 9: "Handheld",
-        10: "Vi India", 11: "WIFI", 12: 1600, 13: 720, 14: "320",
-        15: "ARM64 FP ASIMD AES | 2301 | 8", 16: 2799,
-        17: "PowerVR Rogue GE8320",
-        18: "OpenGL ES 3.2 build 1.11@5425693",
-        19: "Google|9f7d6b8b-b10c-454a-852d-06332cd498eb",
-        20: "151.158.158.220", 21: "en", 22: open_id, 23: str(platform),
-        24: "Handheld", 25: "realme RMX2189", 26: REGION,
-        29: at, 30: 1, 41: "Vi India", 42: "WIFI",
-        57: "1ac4b80ecf0478a44203bf8fac6120f5",
-        60: 19799, 61: 2536, 62: 5056, 64: 2768,
-        65: 19999, 66: 2536, 67: 19799, 73: 1,
+        3: str(datetime.now())[:-7], 4: "free fire", 5: 1, 7: CLIENT_VERSION,
+        8: "Android OS 10 / API-29", 9: "Handheld", 10: "Vi India", 11: "WIFI",
+        12: 1600, 13: 720, 14: "320", 15: "ARM64 FP ASIMD AES | 2301 | 8", 16: 2799,
+        17: "PowerVR Rogue GE8320", 18: "OpenGL ES 3.2 build 1.11@5425693",
+        19: "Google|9f7d6b8b-b10c-454a-852d-06332cd498eb", 20: "151.158.158.220",
+        21: "en", 22: open_id, 23: str(platform), 24: "Handheld", 25: "realme RMX2189",
+        26: REGION, 29: at, 30: 1, 41: "Vi India", 42: "WIFI",
+        57: "1ac4b80ecf0478a44203bf8fac6120f5", 60: 19799, 61: 2536, 62: 5056,
+        64: 2768, 65: 19999, 66: 2536, 67: 19799, 73: 1,
         74: "/data/app/com.dts.freefiremax-ShI7E0dK8p1IiZ785pvuVQ==/lib/arm64",
         76: 2, 77: "apk", 78: 2, 79: 2, 81: "64", 83: "2019118527",
         86: "OpenGLES3", 87: 3071, 88: 4, 92: 67920, 93: "android_max",
         94: "KqsHT+UrR1HKqb6+1db+Ofei+NtZr2+hbiBo3yKDL8w+8E3S5qF2IgEEe1fFQFyHRzl4iyHjHp+QsfeLbjJ6+DidTiKxm0ak2uYYa6QR4nAUdlZR",
-        95: 111107, 96: '{"cur_rate":null,"support_etc2":true}',
-        97: 1, 98: 1, 99: str(platform), 100: str(platform), 102: "",
-        104: 83812, 105: 1,
+        95: 111107, 96: '{"cur_rate":null,"support_etc2":true}', 97: 1, 98: 1,
+        99: str(platform), 100: str(platform), 102: "", 104: 83812, 105: 1,
         106: "https://dl-bs.ggpolarbear.com/live/ABHotUpdates/|https://core-bs.ggpolarbear.com/live/ABHotUpdates/|a4332cb1c1a84e51dd77441e4856ed5a",
         107: "1.9393e7b8e53e8aeb",
     })
 
 def _extract_major(raw):
-    for off in (0, 64):
-        if len(raw) <= off:
-            continue
-        root = parse_proto(raw[off:])
+    candidates = [raw[off:] for off in (0, 64) if len(raw) > off]
+    dec = aes_dec(raw)
+    if dec: candidates.append(dec)
+    for chunk in candidates:
+        root = parse_proto(chunk)
         jwt = _first(root, 8)
         if isinstance(jwt, bytes):
             try: jwt = jwt.decode("utf-8", "ignore")
             except Exception: jwt = None
-        if not (isinstance(jwt, str) and jwt.count(".") == 2
-                and len(jwt) > 100):
+        if not (isinstance(jwt, str) and jwt.count(".") == 2 and len(jwt) > 100):
             continue
         def _b(f):
             v = _first(root, f)
-            if isinstance(v, (bytes, bytearray)) and len(v) == 16:
-                return bytes(v)
+            if isinstance(v, (bytes, bytearray)) and len(v) == 16: return bytes(v)
             if isinstance(v, str) and len(v) == 32:
                 try: return bytes.fromhex(v)
                 except Exception: pass
             return None
         key, iv = _b(22), _b(23)
-        if not key or not iv:
-            continue
-        acc = to_int(_first(root, 1), 0)
-        kts = to_int(_first(root, 21), int(time.time()))
-        return jwt, key, iv, acc, kts
-    raise RuntimeError("JWT/keys not found in MajorLogin")
+        if not key or not iv: continue
+        return jwt, key, iv, to_int(_first(root, 1), 0), to_int(_first(root, 21), int(time.time()))
+    raise RuntimeError(f"MajorLogin rejected/empty ({len(raw)}B)")
 
 def _major_login(open_id, at):
     body = aes_enc(_build_major(open_id, at, "4"))
@@ -762,114 +569,130 @@ def _major_login(open_id, at):
         "Host": "loginbp.ppmainecoonghj.com",
         "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
         "Accept": "*/*", "X-GA-SV": str(int(time.time())),
-        "Authorization": "Bearer ", "X-GA": "v1 1",
-        "ReleaseVersion": RELEASE_VERSION,
+        "Authorization": "Bearer ", "X-GA": "v1 1", "ReleaseVersion": RELEASE_VERSION,
         "Content-Type": "application/x-www-form-urlencoded",
-        "X-Unity-Version": "2018.4.12f1",
-        "Content-Length": str(len(body)),
+        "X-Unity-Version": "2018.4.12f1", "Content-Length": str(len(body)),
     }, timeout=30, verify=False)
+    if r.status_code == 429:
+        raise RateLimitError("MajorLogin HTTP 429")
     if r.status_code != 200:
         raise RuntimeError(f"MajorLogin HTTP {r.status_code}")
     return _extract_major(r.content)
 
 def _get_login_data(jwt, open_id):
     body = aes_enc(_serialize({
-        3: time.strftime("%Y-%m-%d %H:%M:%S"),
-        4: "free fire", 5: 1, 7: CLIENT_VERSION,
-        8: "Android OS 15 / API-35", 9: "Handheld",
-        10: "airtel", 11: "CarrierDataNetwork", 12: 2400, 13: 1080, 14: "400",
-        15: "ARM64 FP ASIMD AES | 4800 | 8", 16: 7461,
+        3: time.strftime("%Y-%m-%d %H:%M:%S"), 4: "free fire", 5: 1, 7: CLIENT_VERSION,
+        8: "Android OS 15 / API-35", 9: "Handheld", 10: "airtel", 11: "CarrierDataNetwork",
+        12: 2400, 13: 1080, 14: "400", 15: "ARM64 FP ASIMD AES | 4800 | 8", 16: 7461,
         17: "Adreno (TM) 710", 18: "OpenGL ES 3.2",
-        19: "Google|0ea5b865-94e6-42dd-9f40-f52a63378bc7",
-        20: "27.59.76.15", 21: "en", 22: open_id, 23: "4", 24: "Handheld",
-        25: "motorola moto g96 5G", 26: REGION,
-        29: jwt, 30: 1, 41: "airtel", 42: "4G",
-        57: "1ac4b80ecf0478a44203bf8fac6120f5",
-        60: 111316, 61: 73226, 62: 690, 64: 73354,
-        65: 111316, 66: 73354, 67: 111316, 73: 3,
-        74: "/data/app/arm64", 76: 2, 77: "apk", 78: 2, 79: 2,
-        81: "64", 83: "2019118527", 85: 3,
-        86: "OpenGLES3", 87: 4095, 88: 4,
-        90: "New Delhi", 91: "DL", 92: 12573, 93: "android_max",
+        19: "Google|0ea5b865-94e6-42dd-9f40-f52a63378bc7", 20: "27.59.76.15",
+        21: "en", 22: open_id, 23: "4", 24: "Handheld", 25: "motorola moto g96 5G",
+        26: REGION, 29: jwt, 30: 1, 41: "airtel", 42: "4G",
+        57: "1ac4b80ecf0478a44203bf8fac6120f5", 60: 111316, 61: 73226, 62: 690,
+        64: 73354, 65: 111316, 66: 73354, 67: 111316, 73: 3, 74: "/data/app/arm64",
+        76: 2, 77: "apk", 78: 2, 79: 2, 81: "64", 83: "2019118527", 85: 3,
+        86: "OpenGLES3", 87: 4095, 88: 4, 90: "New Delhi", 91: "DL", 92: 12573,
+        93: "android_max",
         94: "KqsHT0wswggWbev04P17TGvl/w+c875HviaAj4qL+YhymI7Psonj/aQgNTNLf+4nm1LzYE6DxxzpZH9FX0Kt119zYuGdivC/V7aWpj4/HNhVAwJy",
-        95: 111107, 96: '{"cur_rate":[60,90,120,144],"support_etc2":true}',
-        97: 1, 99: "0", 100: "4", 102: "",
-        104: 95926, 105: 1,
+        95: 111107, 96: '{"cur_rate":[60,90,120,144],"support_etc2":true}', 97: 1,
+        99: "0", 100: "4", 102: "", 104: 95926, 105: 1,
         106: "https://dl.cdn.freefiremobile.com/live/ABHotUpdates/|https://dl-core.cdn.freefiremobile.com/live/ABHotUpdates/|a4332cb1c1a84e51dd77441e4856ed5a",
         107: "1.7a99d677ab872769",
     }))
-    r = requests.post(f"https://{GETLOGIN_HOST}/GetLoginData", data=body,
-                      headers={
+    r = requests.post(f"https://{GETLOGIN_HOST}/GetLoginData", data=body, headers={
         "Host": GETLOGIN_HOST,
         "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
         "Accept": "*/*", "X-GA-SV": str(int(time.time())),
-        "Authorization": f"Bearer {jwt}", "X-GA": "v1 1",
-        "ReleaseVersion": RELEASE_VERSION,
+        "Authorization": f"Bearer {jwt}", "X-GA": "v1 1", "ReleaseVersion": RELEASE_VERSION,
         "Content-Type": "application/x-www-form-urlencoded",
-        "X-Unity-Version": "2018.4.12f1",
-        "Content-Length": str(len(body)),
+        "X-Unity-Version": "2018.4.12f1", "Content-Length": str(len(body)),
     }, timeout=20, verify=False)
     if r.status_code != 200:
         raise RuntimeError(f"GetLoginData HTTP {r.status_code}")
     raw = r.content
     for off in (0, 64):
-        if len(raw) <= off:
-            continue
+        if len(raw) <= off: continue
         root = parse_proto(raw[off:])
         online = _first(root, 14)
         if isinstance(online, bytes):
             try: online = online.decode("utf-8", "ignore")
             except Exception: online = ""
         if isinstance(online, str) and ":" in online:
-            return {"online": online,
-                    "region": to_str(_first(root, 3), REGION).upper(),
+            return {"online": online, "region": to_str(_first(root, 3), REGION).upper(),
                     "nickname": to_str(_first(root, 4), "")}
     raise RuntimeError("no online_ip_port in GetLoginData")
 
-def login(uid, pwd):
-    oid, at = _oauth(uid, pwd)
-    jwt, key, iv, acc, kts = _major_login(oid, at)
-    gld = _get_login_data(jwt, oid)
-    host, port = gld["online"].rsplit(":", 1)
-    return {"jwt": jwt, "key": key, "iv": iv, "acc_id": acc, "kts": kts,
-            "host": host, "port": int(port),
-            "region": gld["region"], "nickname": gld["nickname"]}
+def login(uid, pwd, force_fresh=False):
+    global LOGIN_COOLDOWN_UNTIL, LAST_LOGIN_AT, LAST_COOLDOWN_LOG
+    now = time.time()
+    cached = SESSION_CACHE.get(uid)
+    if cached and not force_fresh and (now - cached["ts"] < 1500):
+        return cached
+
+    with LOGIN_LOCK:
+        # Re-check cache after acquiring lock
+        now = time.time()
+        cached = SESSION_CACHE.get(uid)
+        if cached and not force_fresh and (now - cached["ts"] < 1500):
+            return cached
+
+        # Global 429 cooldown
+        if now < LOGIN_COOLDOWN_UNTIL:
+            wait_s = LOGIN_COOLDOWN_UNTIL - now
+            if now - LAST_COOLDOWN_LOG > 10:
+                LAST_COOLDOWN_LOG = now
+                warn(f"Rate-limit cooldown active ({wait_s:.0f}s left)...")
+            time.sleep(min(wait_s, 10.0))
+            if time.time() < LOGIN_COOLDOWN_UNTIL:
+                raise RateLimitError("Waiting cooldown")
+
+        # Stagger logins by 1.2s so Garena does not return 429
+        gap = time.time() - LAST_LOGIN_AT
+        if gap < 1.2:
+            time.sleep(1.2 - gap)
+
+        try:
+            oid, at = _oauth(uid, pwd)
+            jwt, key, iv, acc, kts = _major_login(oid, at)
+            gld = _get_login_data(jwt, oid)
+            host, port = gld["online"].rsplit(":", 1)
+            res = {"jwt": jwt, "key": key, "iv": iv, "acc_id": acc, "kts": kts,
+                   "oid": oid, "host": host, "port": int(port),
+                   "region": gld["region"], "nickname": gld["nickname"],
+                   "ts": time.time()}
+            SESSION_CACHE[uid] = res
+            LAST_LOGIN_AT = time.time()
+            return res
+        except RateLimitError:
+            LAST_LOGIN_AT = time.time()
+            LOGIN_COOLDOWN_UNTIL = time.time() + 25.0
+            raise
+        except Exception:
+            LAST_LOGIN_AT = time.time()
+            raise
 
 # ═══════════════════════════════════════════════════════════════════════
-#  TCP FRAMING
+#  TCP FRAMING & PHASE 2
 # ═══════════════════════════════════════════════════════════════════════
 class FrameReader:
-    def __init__(self, r):
-        self.r = r
-        self.buf = b""
+    def __init__(self, r): self.r = r; self.buf = b""
     async def _fill(self, n, t):
-        if len(self.buf) >= n:
-            return True
+        if len(self.buf) >= n: return True
         end = time.time() + t
         while len(self.buf) < n:
             rem = end - time.time()
-            if rem <= 0:
-                return False
-            try:
-                ch = await asyncio.wait_for(self.r.read(65536), timeout=rem)
-            except asyncio.TimeoutError:
-                return False
-            if not ch:
-                return False
+            if rem <= 0: return False
+            try: ch = await asyncio.wait_for(self.r.read(65536), timeout=rem)
+            except asyncio.TimeoutError: return False
+            if not ch: return False
             self.buf += ch
         return True
     async def next_frame(self, timeout=1.5):
-        if not await self._fill(5, timeout):
-            return None
-        op = self.buf[:2]
-        ln = int.from_bytes(self.buf[2:5], "big")
-        if ln <= 0 or ln > 200000:
-            self.buf = self.buf[1:]
-            return None
-        if not await self._fill(5 + ln, timeout):
-            return None
-        p = self.buf[5:5+ln]
-        self.buf = self.buf[5+ln:]
+        if not await self._fill(5, timeout): return None
+        op = self.buf[:2]; ln = int.from_bytes(self.buf[2:5], "big")
+        if ln <= 0 or ln > 200000: self.buf = self.buf[1:]; return None
+        if not await self._fill(5 + ln, timeout): return None
+        p = self.buf[5:5+ln]; self.buf = self.buf[5+ln:]
         return op, p
 
 def region_byte(region):
@@ -884,104 +707,70 @@ async def tcp_heartbeat(writer, stop, s, interval=1.0):
     hb = tcp_frame("0e14", bytes.fromhex("080f"), s["key"], s["iv"])
     while not stop.is_set():
         try:
-            if writer.is_closing():
-                return
-            writer.write(hb)
-            await writer.drain()
-        except Exception:
-            return
-        try:
-            await asyncio.wait_for(stop.wait(), timeout=interval)
-            return
-        except asyncio.TimeoutError:
-            pass
+            if writer.is_closing(): return
+            writer.write(hb); await writer.drain()
+        except Exception: return
+        try: await asyncio.wait_for(stop.wait(), timeout=interval); return
+        except asyncio.TimeoutError: pass
 
-# ═══════════════════════════════════════════════════════════════════════
-#  PHASE 1
-# ═══════════════════════════════════════════════════════════════════════
-def phase1_build_match_start(map_code: str) -> bytes:
-    code_key = (map_code or "").strip()
-    if code_key in _MAP_CACHE:
-        return _MAP_CACHE[code_key]
-    map_id, is_craftland = parse_map_code(code_key)
-    raw = build_match_start(code_key)
-    if map_id:
-        if map_id.encode() not in raw:
-            raise RuntimeError("map code not found in MATCH-START")
-        if is_craftland:
-            full = f"#FREEFIRE{map_id}"
-            if full.encode() not in raw:
-                raise RuntimeError("full form not found")
-    _MAP_CACHE[code_key] = raw
-    return raw
-
-# ═══════════════════════════════════════════════════════════════════════
-#  PHASE 2
-# ═══════════════════════════════════════════════════════════════════════
 async def phase2_send_and_wait(uid: str, pwd: str, raw_match_start: bytes):
+    used_cache = uid in SESSION_CACHE
     try:
-        s = await asyncio.to_thread(login, uid, pwd)
+        s = await asyncio.to_thread(login, uid, pwd, False)
+    except RateLimitError:
+        return "RATE_LIMIT"
     except Exception as e:
         err(f"[{uid}] Login failed: {e}")
         return None
 
+    ip = await resolve_host(s["host"])
     try:
         reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(s["host"], s["port"]),
-            timeout=CONNECT_TIMEOUT)
+            asyncio.open_connection(ip, s["port"]), timeout=CONNECT_TIMEOUT)
     except Exception as e:
-        err(f"[{uid}] TCP connect failed: {e}")
+        SESSION_CACHE.pop(uid, None)
+        err(f"[{uid}] TCP connect failed ({ip}:{s['port']}): {e}")
         return None
 
     fr = FrameReader(reader)
     stop = asyncio.Event()
     bt = None
-    result = None
     try:
         enc = aes_enc(s["jwt"].encode(), s["key"], s["iv"])
         auth = (bytes([0x83, region_byte(s["region"])])
                 + int(s["acc_id"]).to_bytes(8, "big")
                 + int(s["kts"]).to_bytes(4, "big")
                 + bytes(4) + len(enc).to_bytes(4, "big") + enc)
-        writer.write(auth)
-        await writer.drain()
+        writer.write(auth); await writer.drain()
 
-        # Ultra-fast initial AUTH frame drain (break as soon as initial frames stop)
-        t0 = time.time()
-        got_rx = False
-        while time.time() - t0 < 2.0:
-            f = await fr.next_frame(timeout=0.25 if got_rx else 0.5)
+        t0 = time.time(); got_rx = False
+        while time.time() - t0 < 2.8:
+            f = await fr.next_frame(timeout=0.6)
             if f:
                 got_rx = True
             elif reader.at_eof():
-                err(f"[{uid}] Server closed after AUTH")
+                if used_cache:
+                    SESSION_CACHE.pop(uid, None)
+                err(f"[{uid}] TCP closed after AUTH")
                 return None
-            elif got_rx:
+            elif got_rx and (time.time() - t0) >= 1.2:
                 break
 
-        c = (_fv(1, 6) + _fb(2, _fv(1, 3) + _fs(2, "2019121269")
-                              + _fv(3, 2) + _fv(4, 1)))
-        writer.write(tcp_frame("1d14", c, s["key"], s["iv"]))
-        await writer.drain()
-
-        await asyncio.sleep(0.15)
-        writer.write(tcp_frame(MATCH_OPCODE, bytes.fromhex(PRELOAD_HEX),
-                               s["key"], s["iv"]))
+        c = _fv(1, 6) + _fb(2, _fv(1, 3) + _fs(2, "2019121269") + _fv(3, 2) + _fv(4, 1))
+        writer.write(tcp_frame("1d14", c, s["key"], s["iv"])); await writer.drain()
+        await asyncio.sleep(0.4)
+        writer.write(tcp_frame(MATCH_OPCODE, bytes.fromhex(PRELOAD_HEX), s["key"], s["iv"]))
         await writer.drain()
 
         pre_deadline = time.time() + PRELOAD_WAIT
         while time.time() < pre_deadline:
-            f = await fr.next_frame(timeout=0.4)
+            f = await fr.next_frame(timeout=0.5)
             if not f:
                 if reader.at_eof():
-                    err(f"[{uid}] Server closed during preload")
+                    err(f"[{uid}] TCP closed during preload")
                     return None
                 continue
-            op, payload = f
-            if op.hex() != "0e00":
-                continue
-            tree = parse_proto(payload)
-            if to_int(_first(tree, 4)) == 32:
+            if f[0].hex() == "0e00" and to_int(_first(parse_proto(f[1]), 4)) == 32:
                 break
 
         writer.write(tcp_frame(MATCH_OPCODE, raw_match_start, s["key"], s["iv"]))
@@ -993,395 +782,236 @@ async def phase2_send_and_wait(uid: str, pwd: str, raw_match_start: bytes):
             f = await fr.next_frame(timeout=1.0)
             if not f:
                 if reader.at_eof():
-                    err(f"[{uid}] Server closed before match response")
+                    err(f"[{uid}] TCP closed before match response")
                     break
                 continue
             op, payload = f
-            if op.hex() != "0e00":
-                continue
+            if op.hex() != "0e00": continue
             tree = parse_proto(payload)
-            f4 = _first(tree, 4)
-            if to_int(f4) == 16:
+            if to_int(_first(tree, 4)) == 16:
                 inner = _first(tree, 5)
                 if isinstance(inner, (bytes, bytearray)):
                     inner = parse_proto(bytes(inner))
                 if isinstance(inner, dict):
                     udp = to_str(_first(inner, 2))
-                    if udp and ":" in udp:
-                        udp_key = to_str(_first(inner, 3))
-                        match_id = to_int(_first(inner, 1))
-                        room_code = to_str(_first(inner, 19))
-                        room_name = to_str(_first(inner, 20))
-                        mask = _resolve_mask(to_str(_first(inner, 42)))
-                        result = {
+                    udp_key = to_str(_first(inner, 3))
+                    if udp and ":" in udp and len(udp_key) == 32:
+                        return {
                             "udp_server": udp, "udp_key": udp_key,
-                            "mask": mask, "match_id": match_id,
+                            "mask": _resolve_mask(to_str(_first(inner, 42))),
+                            "match_id": to_int(_first(inner, 1)),
                             "account_id": int(s["acc_id"]),
-                            "room_code": room_code, "room_name": room_name,
-                            "nickname": s["nickname"],
+                            "room_code": to_str(_first(inner, 19)),
+                            "room_name": to_str(_first(inner, 20)),
                         }
-                        return result
-            udp = find_udp_server(tree)
-            if udp:
-                result = {
-                    "udp_server": udp, "udp_key": "", "mask": DEFAULT_MASK,
-                    "match_id": 0, "account_id": int(s["acc_id"]),
-                    "room_code": "", "room_name": "",
-                    "nickname": s["nickname"],
-                }
-                return result
-        err(f"[{uid}] No UDP server received")
+        err(f"[{uid}] Match start timeout (no UDP server)")
         return None
     finally:
         if bt is not None and not bt.done():
             stop.set()
-            try:
-                await asyncio.wait_for(bt, timeout=2.0)
-            except (asyncio.TimeoutError, asyncio.CancelledError):
-                bt.cancel()
-        try:
-            writer.close()
-            await writer.wait_closed()
-        except Exception:
-            pass
+            try: await asyncio.wait_for(bt, timeout=2.0)
+            except Exception: bt.cancel()
+        try: writer.close(); await writer.wait_closed()
+        except Exception: pass
 
 # ═══════════════════════════════════════════════════════════════════════
-#  MATCH SESSION
+#  MATCH SESSION (UDP)
 # ═══════════════════════════════════════════════════════════════════════
 class MatchSession:
     _counter = 0
-    def __init__(self, tag, uid, match, lifetime, map_label="Q07D64"):
+    def __init__(self, tag, uid, match, lifetime):
         MatchSession._counter += 1
         self.session_id = MatchSession._counter
-        self.tag = tag
-        self.uid = uid
-        self.match = match
-        self.lifetime = lifetime
-        self.map_label = map_label or "Q07D64"
+        self.tag = tag; self.uid = uid; self.match = match; self.lifetime = lifetime
         self.join_confirmed = asyncio.Event()
-        self.joined = False
-        self.entity_id = None
-        self.started_at = time.time()
-        self.ended_at = None
-        self.stop = asyncio.Event()
-        self.task = None
+        self.joined = False; self.entity_id = None
+        self.started_at = time.time(); self.stop = asyncio.Event(); self.task = None
         self.udp_server = match["udp_server"]
-        self.match_id = match["match_id"]
-        self.account_id = match["account_id"]
-
-    def start(self):
-        self.task = asyncio.create_task(
-            self.run(), name=f"MatchSession-{self.session_id}")
-        return self.task
-
-    def is_done(self):
-        return self.task is not None and self.task.done()
-
-    def uptime(self):
-        return time.time() - self.started_at
-
-    async def stop_now(self):
-        self.stop.set()
-        if self.task and not self.task.done():
-            try:
-                await asyncio.wait_for(asyncio.shield(self.task), timeout=2.0)
-            except (asyncio.TimeoutError, asyncio.CancelledError):
-                self.task.cancel()
-                try: await self.task
-                except Exception: pass
-
-    async def run(self):
-        match = self.match
-        key_hex = match["udp_key"]
-        mask = match["mask"] or DEFAULT_MASK
-        account_id = match["account_id"]
-        match_id = match["match_id"]
-        room_code = match["room_code"]
-        room_name = match["room_name"]
-        try:
-            key = bytes.fromhex(key_hex)
-        except Exception:
-            err(f"{self.tag} Bad udp_key")
-            self.join_confirmed.set()
-            return
-        if len(key) != 16:
-            err(f"{self.tag} udp_key invalid length")
-            self.join_confirmed.set()
-            return
-        if not (isinstance(mask, str) and len(mask) == 5
-                and sorted(mask) == list("01234")):
-            mask = DEFAULT_MASK
-        try:
-            host, port = self.udp_server.rsplit(":", 1)
-            port = int(port)
-        except Exception as e:
-            err(f"{self.tag} Invalid UDP server: {e}")
-            self.join_confirmed.set()
-            return
-        ip = await resolve_host(host)
-        loop = asyncio.get_running_loop()
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setblocking(False)
-        try:
-            sock.connect((ip, port))
-        except OSError as e:
-            err(f"{self.tag} UDP connect failed: {e}")
-            sock.close()
-            self.join_confirmed.set()
-            return
-
-        recv_orders = set()
-        ack_next = [0]
-        last_ack_time = [time.time()]
-        last_force = [0.0]
-        stop_udp = asyncio.Event()
-        t_ping_base = [time.time()]
-        cmd176_seen = [False]
-        my_entity = {"id": None, "spawn": (0.0, 0.0, 0.0), "aid": None}
-
-        async def tx(pkt):
-            try:
-                await loop.sock_sendall(sock, pkt)
-            except OSError:
-                pass
-
-        async def rx(timeout=1.0):
-            try:
-                return await asyncio.wait_for(
-                    loop.sock_recv(sock, 65536), timeout=timeout)
-            except asyncio.TimeoutError:
-                return None
-            except OSError:
-                return b""
-
-        def body_plain(h, pkt):
-            off = h["header_len"] + h.get("extra", 0)
-            b = pkt[off:off + h["length"]]
-            pl = udp_dec(b, key) if h["flags"] & 1 else b
-            if h["flags"] & 1:
-                pl = strip_tea_pad(pl)
-            return pl
-
-        async def send_ack(n):
-            last_ack_time[0] = time.time()
-            await tx(pkt_ack(n, key, mask, msg_key=0x68))
-
-        async def handle(data):
-            h = decode_header(data, key, mask)
-            if not h:
-                return None
-            if h["cmd"] == 176 and not cmd176_seen[0]:
-                plain = body_plain(h, data)
-                eid, aid, pos = parse_player_sync(plain)
-                cmd176_seen[0] = True
-                my_entity["id"] = eid if eid else account_id
-                my_entity["spawn"] = pos
-                my_entity["aid"] = aid
-            oid = h.get("orderId")
-            if oid is not None and h["cmd"] != 2:
-                recv_orders.add(oid)
-                while ack_next[0] in recv_orders:
-                    ack_next[0] += 1
-                if oid >= ack_next[0]:
-                    ack_next[0] = oid + 1
-            if h["cmd"] != 2:
-                await send_ack(max(1, ack_next[0]))
-            return h
-
-        async def ping_loop():
-            while not stop_udp.is_set():
-                tick = (PING_TICK_BASE - 2 * int(
-                    (time.time() - t_ping_base[0]) * 1000)) & 0xFFFFFFFF
-                try:
-                    await loop.sock_sendall(sock, pkt_ping(tick, key, mask))
-                except OSError:
-                    break
-                try:
-                    await asyncio.wait_for(stop_udp.wait(),
-                                           timeout=PING_INTERVAL)
-                    break
-                except asyncio.TimeoutError:
-                    pass
-
-        async def idle_loop():
-            while not stop_udp.is_set():
-                try:
-                    await loop.sock_sendall(sock, pkt_idle(key, mask))
-                except OSError:
-                    break
-                try:
-                    await asyncio.wait_for(stop_udp.wait(),
-                                           timeout=IDLE_INTERVAL)
-                    break
-                except asyncio.TimeoutError:
-                    pass
-
-        async def force_ack_if_needed():
-            now = time.time()
-            if (recv_orders
-                    and now - last_ack_time[0] > ACK_FORCE_AFTER
-                    and now - last_force[0] > 0.2):
-                last_force[0] = now
-                highest = max(recv_orders) + 1
-                if highest > ack_next[0]:
-                    ack_next[0] = highest
-                    await send_ack(highest)
-
-        ping_task = asyncio.create_task(ping_loop())
-        idle_task = asyncio.create_task(idle_loop())
-        try:
-            suffix = str(1000 + secrets.randbelow(9000))
-            await tx(pkt_hello(str(account_id), suffix, key, mask))
-            deadline = time.time() + 6.0
-            while time.time() < deadline:
-                if self.stop.is_set():
-                    return
-                data = await rx(0.4)
-                if data is None:
-                    continue
-                if data == b"":
-                    break
-                h = await handle(data)
-                if h and h["cmd"] == 1 and h["msg_key"] != 0x5E:
-                    break
-
-            await tx(pkt_auth3043(1, account_id, match_id, key, mask,
-                                  order_id=0, msg_key=0x60))
-            await tx(pkt_auth3043(2, account_id, match_id, key, mask,
-                                  order_id=1, msg_key=0x5E))
-            deadline = time.time() + 6.0
-            while time.time() < deadline:
-                if self.stop.is_set():
-                    return
-                data = await rx(0.4)
-                if data is None:
-                    continue
-                if data == b"":
-                    break
-                h = await handle(data)
-                if h and h["cmd"] in (3044, 3045):
-                    break
-
-            await asyncio.sleep(0.25)
-            await tx(pkt_auth448(account_id, match_id, room_code, room_name,
-                                 key, mask, order_id=2, msg_key=0x60))
-
-            ent_deadline = time.time() + ENTITY_WAIT
-            while time.time() < ent_deadline and not cmd176_seen[0]:
-                if self.stop.is_set():
-                    break
-                data = await rx(0.35)
-                if data is None:
-                    await force_ack_if_needed()
-                    continue
-                if data == b"":
-                    break
-                await handle(data)
-
-            self.joined = cmd176_seen[0]
-            if self.joined:
-                self.entity_id = my_entity["id"]
-            self.join_confirmed.set()
-
-            if not self.joined:
-                warn(f"{self.tag} Not joined (timeout waiting sync)")
-                return
-
-            deadline = t_ping_base[0] + self.lifetime
-            while (time.time() < deadline
-                   and not self.stop.is_set()
-                   and not stop_udp.is_set()):
-                data = await rx(0.5)
-                if data is None:
-                    await force_ack_if_needed()
-                    continue
-                if data == b"":
-                    break
-                await handle(data)
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            err(f"{self.tag} Session error: {e!r}")
-        finally:
-            self.ended_at = time.time()
-            self.join_confirmed.set()
-            stop_udp.set()
-            for t in (ping_task, idle_task):
-                if t and not t.done():
-                    t.cancel()
-            await asyncio.gather(ping_task, idle_task, return_exceptions=True)
-            try: sock.close()
-            except Exception: pass
-
-# ═══════════════════════════════════════════════════════════════════════
-#  ACCOUNT LOOP
-# ═══════════════════════════════════════════════════════════════════════
-async def sleep_with_stop(delay, stop_event):
-    if delay <= 0:
-        return stop_event.is_set()
-    try:
-        await asyncio.wait_for(stop_event.wait(), timeout=delay)
-        return True
-    except asyncio.TimeoutError:
-        return False
-
-class AccountRunner:
-    _runner_seq = 0
-    def __init__(self, uid, pwd):
-        AccountRunner._runner_seq += 1
-        self._offset = AccountRunner._runner_seq - 1
-        self.uid = uid
-        self.pwd = pwd
-        self.sessions = []
-        self.matches_finished = ACCOUNT_STATE.get(uid, {}).get("matches_finished", 0)
-        self.matches_started = ACCOUNT_STATE.get(uid, {}).get("matches_started", 0)
-        self.stop = asyncio.Event()
-        self.task = None
-        self.status = "idle"
-        self.entity_id = None
-        self.current_map = ""
-        self.iteration = 0
-        self.current_session = None
-
-    def update_state(self):
-        st = ACCOUNT_STATE.setdefault(self.uid, {})
-        st["uid"] = self.uid
-        st["status"] = self.status
-        st["matches_started"] = self.matches_started
-        st["matches_finished"] = self.matches_finished
-        st["entity_id"] = self.entity_id
-        st["current_map"] = self.current_map
-        st["active_sessions"] = len([s for s in self.sessions if not s.is_done()])
-        st["uptime"] = int(time.time() - getattr(self, "started_at", time.time())) \
-            if self.status not in ("idle", "stopped", "error") else 0
 
     def start(self):
         self.task = asyncio.create_task(self.run())
         return self.task
 
+    def is_done(self): return self.task is not None and self.task.done()
+    def uptime(self): return time.time() - self.started_at
+
     async def stop_now(self):
         self.stop.set()
-        if self.current_session:
-            await self.current_session.stop_now()
-        for s in list(self.sessions):
-            await s.stop_now()
         if self.task and not self.task.done():
-            self.task.cancel()
-            try: await self.task
-            except Exception: pass
+            try: await asyncio.wait_for(asyncio.shield(self.task), timeout=2.0)
+            except Exception:
+                self.task.cancel()
+                try: await self.task
+                except Exception: pass
 
     async def run(self):
-        self.started_at = time.time()
-        self.status = "running"
-        self.update_state()
-        tag = f"[{self.uid}]"
-        info(f"{tag} Runner started")
+        m = self.match
+        try: key = bytes.fromhex(m["udp_key"])
+        except Exception: key = b""
+        if len(key) != 16:
+            err(f"{self.tag} Bad UDP key"); self.join_confirmed.set(); return
+        mask = m["mask"] if (isinstance(m["mask"], str) and len(m["mask"]) == 5 and sorted(m["mask"]) == list("01234")) else DEFAULT_MASK
+        host, port = self.udp_server.rsplit(":", 1)
+        ip = await resolve_host(host)
+        loop = asyncio.get_running_loop()
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setblocking(False)
+        try:
+            sock.connect((ip, int(port)))
+        except OSError as e:
+            err(f"{self.tag} UDP connect failed: {e}")
+            sock.close(); self.join_confirmed.set(); return
 
+        recv_orders = set(); ack_next = [0]; last_ack = [time.time()]; last_force = [0.0]
+        stop_udp = asyncio.Event(); t_base = [time.time()]; cmd176 = [False]
+        acc_id, mid, rc, rn = m["account_id"], m["match_id"], m["room_code"], m["room_name"]
+
+        async def tx(pkt):
+            try: await loop.sock_sendall(sock, pkt)
+            except OSError: pass
+
+        async def rx(timeout=1.0):
+            try: return await asyncio.wait_for(loop.sock_recv(sock, 65536), timeout=timeout)
+            except asyncio.TimeoutError: return None
+            except OSError: return b""
+
+        async def send_ack(n):
+            last_ack[0] = time.time()
+            await tx(pkt_ack(n, key, mask, msg_key=0x68))
+
+        async def handle(data):
+            h = decode_header(data, key, mask)
+            if not h: return None
+            if h["cmd"] == 176 and not cmd176[0]:
+                off = h["header_len"] + h.get("extra", 0)
+                b = data[off:off + h["length"]]
+                pl = strip_tea_pad(udp_dec(b, key)) if h["flags"] & 1 else b
+                eid, _, _ = parse_player_sync(pl)
+                cmd176[0] = True; self.entity_id = eid if eid else acc_id
+            oid = h.get("orderId")
+            if oid is not None and h["cmd"] != 2:
+                recv_orders.add(oid)
+                while ack_next[0] in recv_orders: ack_next[0] += 1
+                if oid >= ack_next[0]: ack_next[0] = oid + 1
+            if h["cmd"] != 2: await send_ack(max(1, ack_next[0]))
+            return h
+
+        async def ping_loop():
+            while not stop_udp.is_set():
+                tick = (PING_TICK_BASE - 2 * int((time.time() - t_base[0]) * 1000)) & 0xFFFFFFFF
+                try: await loop.sock_sendall(sock, pkt_ping(tick, key, mask))
+                except OSError: break
+                try: await asyncio.wait_for(stop_udp.wait(), timeout=PING_INTERVAL); break
+                except asyncio.TimeoutError: pass
+
+        async def idle_loop():
+            while not stop_udp.is_set():
+                try: await loop.sock_sendall(sock, pkt_idle(key, mask))
+                except OSError: break
+                try: await asyncio.wait_for(stop_udp.wait(), timeout=IDLE_INTERVAL); break
+                except asyncio.TimeoutError: pass
+
+        async def force_ack():
+            now = time.time()
+            if recv_orders and now - last_ack[0] > ACK_FORCE_AFTER and now - last_force[0] > 0.2:
+                last_force[0] = now; hi = max(recv_orders) + 1
+                if hi > ack_next[0]: ack_next[0] = hi; await send_ack(hi)
+
+        pt = asyncio.create_task(ping_loop())
+        it = asyncio.create_task(idle_loop())
+        try:
+            await tx(pkt_hello(str(acc_id), str(1000 + secrets.randbelow(9000)), key, mask))
+            dl = time.time() + 8.0
+            while time.time() < dl and not self.stop.is_set():
+                d = await rx(0.5)
+                if d is None: continue
+                if d == b"": break
+                h = await handle(d)
+                if h and h["cmd"] == 1 and h["msg_key"] != 0x5E: break
+
+            await tx(pkt_auth3043(1, acc_id, mid, key, mask, order_id=0, msg_key=0x60))
+            await tx(pkt_auth3043(2, acc_id, mid, key, mask, order_id=1, msg_key=0x5E))
+            dl = time.time() + 8.0
+            while time.time() < dl and not self.stop.is_set():
+                d = await rx(0.5)
+                if d is None: continue
+                if d == b"": break
+                h = await handle(d)
+                if h and h["cmd"] in (3044, 3045): break
+
+            await asyncio.sleep(0.8)
+            await tx(pkt_auth448(acc_id, mid, rc, rn, key, mask, order_id=2, msg_key=0x60))
+
+            edl = time.time() + ENTITY_WAIT
+            while time.time() < edl and not cmd176[0] and not self.stop.is_set():
+                d = await rx(0.4)
+                if d is None: await force_ack(); continue
+                if d == b"": break
+                await handle(d)
+
+            self.joined = cmd176[0]
+            self.join_confirmed.set()
+            if not self.joined:
+                warn(f"{self.tag} UDP timeout (no response from {self.udp_server})")
+                return
+
+            dl = t_base[0] + self.lifetime
+            while time.time() < dl and not self.stop.is_set() and not stop_udp.is_set():
+                d = await rx(0.5)
+                if d is None: await force_ack(); continue
+                if d == b"": break
+                await handle(d)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            err(f"{self.tag} UDP error: {e!r}")
+        finally:
+            self.join_confirmed.set(); stop_udp.set()
+            for t in (pt, it):
+                if t and not t.done(): t.cancel()
+            await asyncio.gather(pt, it, return_exceptions=True)
+            try: sock.close()
+            except Exception: pass
+
+# ═══════════════════════════════════════════════════════════════════════
+#  ACCOUNT RUNNER
+# ═══════════════════════════════════════════════════════════════════════
+async def sleep_with_stop(delay, stop_event):
+    if delay <= 0: return stop_event.is_set()
+    try: await asyncio.wait_for(stop_event.wait(), timeout=delay); return True
+    except asyncio.TimeoutError: return False
+
+class AccountRunner:
+    _seq = 0
+    def __init__(self, uid, pwd):
+        AccountRunner._seq += 1
+        self._offset = AccountRunner._seq - 1
+        self.uid = uid; self.pwd = pwd
+        self.matches_finished = ACCOUNT_STATE.get(uid, {}).get("matches_finished", 0)
+        self.matches_started = ACCOUNT_STATE.get(uid, {}).get("matches_started", 0)
+        self.stop = asyncio.Event(); self.task = None
+        self.status = "idle"; self.entity_id = None; self.current_map = ""
+        self.iteration = 0; self.current_session = None; self.active_sessions = 0
+
+    def update_state(self):
+        st = ACCOUNT_STATE.setdefault(self.uid, {})
+        st.update({
+            "uid": self.uid, "status": self.status,
+            "matches_started": self.matches_started,
+            "matches_finished": self.matches_finished,
+            "entity_id": self.entity_id, "current_map": self.current_map,
+            "active_sessions": self.active_sessions,
+        })
+
+    async def run(self):
+        self.status = "running"; self.update_state()
+        tag = f"[{self.uid}]"
         try:
             while not self.stop.is_set() and not STOP_EVENT.is_set():
-                max_cap = int(SETTINGS.get("max_matches") or 0)
-                if max_cap > 0 and STATS["joined"] >= max_cap:
-                    info(f"{tag} Global match cap ({max_cap}) reached")
+                if ACCOUNT_RUNNERS.get(self.uid) is not self:
+                    break
+                cap = int(SETTINGS.get("max_matches") or 0)
+                if cap > 0 and STATS["joined"] >= cap:
                     break
 
                 self.iteration += 1
@@ -1394,120 +1024,84 @@ class AccountRunner:
                     raw = await asyncio.to_thread(phase1_build_match_start, map_code)
                 except Exception as e:
                     err(f"{tag} Map error ({map_label}): {e}")
-                    self.status = "error"
-                    self.update_state()
-                    await sleep_with_stop(2.0, self.stop)
-                    continue
+                    self.status = "error"; self.update_state()
+                    await sleep_with_stop(3.0, self.stop); continue
 
                 try:
-                    self.status = f"starting ({map_label})"
-                    self.update_state()
-
+                    self.status = f"starting ({map_label})"; self.update_state()
                     match = await phase2_send_and_wait(self.uid, self.pwd, raw)
-                    with STATS_LOCK:
-                        STATS["attempts"] += 1
 
+                    if match == "RATE_LIMIT":
+                        self.status = "cooldown"; self.update_state()
+                        await sleep_with_stop(15.0, self.stop); continue
+
+                    with STATS_LOCK: STATS["attempts"] += 1
                     if not match:
-                        with STATS_LOCK:
-                            STATS["failed"] += 1
-                        warn(f"{tag} Match start failed, retrying...")
-                        await sleep_with_stop(max(0.5, float(SETTINGS["rejoin_delay"])), self.stop)
-                        continue
+                        with STATS_LOCK: STATS["failed"] += 1
+                        await sleep_with_stop(5.0, self.stop); continue
 
-                    session = MatchSession(
-                        tag, self.uid, match,
-                        float(SETTINGS["lifetime"]),
-                        map_label=map_label,
-                    )
+                    session = MatchSession(tag, self.uid, match, float(SETTINGS["lifetime"]))
                     self.current_session = session
                     session.start()
                     await session.join_confirmed.wait()
 
                     if session.joined:
-                        self.status = "joined"
+                        self.status = "joined"; self.active_sessions = 1
                         self.entity_id = session.entity_id
                         self.matches_started += 1
-                        with STATS_LOCK:
-                            STATS["joined"] += 1
-                        self.sessions.append(session)
+                        with STATS_LOCK: STATS["joined"] += 1
                         self.update_state()
-                        ok(f"{tag} ✓ Match Joined! Map={map_label} | Entity={session.entity_id} | Played={self.matches_finished}")
+                        ok(f"{tag} ✓ Joined! Map={map_label} | Entity={session.entity_id} | Played={self.matches_finished}")
 
-                        # Wait for current match to finish, then immediately start next match!
-                        try:
-                            await session.task
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception:
-                            pass
+                        try: await session.task
+                        except asyncio.CancelledError: raise
+                        except Exception: pass
 
-                        if session in self.sessions:
-                            self.sessions.remove(session)
+                        self.active_sessions = 0
                         self.matches_finished += 1
-                        with STATS_LOCK:
-                            STATS["finished"] += 1
-                        dur = int(session.uptime())
-                        ok(f"{tag} ✔ Match Completed ({dur}s) | Total Played={self.matches_finished}")
-                        self.current_session = None
-                        self.status = "running"
-                        self.update_state()
+                        with STATS_LOCK: STATS["finished"] += 1
+                        ok(f"{tag} ✔ Completed ({int(session.uptime())}s) | Total Played={self.matches_finished}")
+                        self.current_session = None; self.status = "running"; self.update_state()
                     else:
-                        with STATS_LOCK:
-                            STATS["failed"] += 1
+                        with STATS_LOCK: STATS["failed"] += 1
                         await session.stop_now()
-                        self.current_session = None
-                        self.status = "running"
-                        self.update_state()
+                        self.current_session = None; self.active_sessions = 0
+                        self.status = "running"; self.update_state()
+                        await sleep_with_stop(3.0, self.stop); continue
 
-                    if self.stop.is_set() or STOP_EVENT.is_set():
-                        break
-
+                    if self.stop.is_set() or STOP_EVENT.is_set(): break
                     delay = float(SETTINGS.get("rejoin_delay") or 0.0)
-                    if delay > 0:
-                        await sleep_with_stop(delay, self.stop)
-
+                    if delay > 0: await sleep_with_stop(delay, self.stop)
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
-                    err(f"{tag} Loop error: {e!r}")
-                    await sleep_with_stop(1.0, self.stop)
+                    err(f"{tag} Error: {e!r}")
+                    await sleep_with_stop(3.0, self.stop)
         except asyncio.CancelledError:
             pass
         finally:
             if self.current_session:
-                await self.current_session.stop_now()
-                self.current_session = None
-            for s in list(self.sessions):
-                await s.stop_now()
-            self.sessions.clear()
-            self.status = "stopped"
-            self.update_state()
-            info(f"{tag} Stopped (Total Played={self.matches_finished})")
+                await self.current_session.stop_now(); self.current_session = None
+            self.active_sessions = 0; self.status = "stopped"; self.update_state()
 
 # ═══════════════════════════════════════════════════════════════════════
 #  ACCOUNTS IO
 # ═══════════════════════════════════════════════════════════════════════
 def load_accounts():
-    if not os.path.exists(ACCOUNTS_FILE):
-        return []
+    if not os.path.exists(ACCOUNTS_FILE): return []
     try:
-        with open(ACCOUNTS_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if isinstance(data, dict):
-            data = data.get("accounts", [])
-        if not isinstance(data, list):
-            return []
-        out = []
+        with open(ACCOUNTS_FILE, "r", encoding="utf-8") as f: data = json.load(f)
+        if isinstance(data, dict): data = data.get("accounts", [])
+        if not isinstance(data, list): return []
+        seen, out = set(), []
         for e in data:
-            if not isinstance(e, dict):
-                continue
+            if not isinstance(e, dict): continue
             uid = str(e.get("uid") or e.get("user") or "").strip()
             pwd = str(e.get("password") or e.get("pass") or "").strip()
-            if uid and pwd:
-                out.append({"uid": uid, "password": pwd})
+            if uid and pwd and uid not in seen:
+                seen.add(uid); out.append({"uid": uid, "password": pwd})
         return out
-    except Exception:
-        return []
+    except Exception: return []
 
 def save_accounts(accounts):
     try:
@@ -1515,204 +1109,71 @@ def save_accounts(accounts):
             json.dump(accounts, f, indent=2, ensure_ascii=False)
         return True
     except Exception as e:
-        err(f"save accounts: {e}")
-        return False
+        err(f"save accounts: {e}"); return False
 
 def refresh_stats():
     accs = load_accounts()
     STATS["total"] = len(accs)
-    active_cnt = 0
-    for u, s in ACCOUNT_STATE.items():
-        st = str(s.get("status", ""))
-        if st in ("running", "joined") or st.startswith("starting"):
-            active_cnt += 1
-    STATS["active"] = active_cnt
-    STATS["offline"] = max(0, len(accs) - active_cnt)
-    STATS["running"] = sum(
-        (s.get("active_sessions") or 0)
-        for s in ACCOUNT_STATE.values())
+    active = sum(1 for s in ACCOUNT_STATE.values()
+                 if str(s.get("status", "")) in ("running", "joined", "cooldown")
+                 or str(s.get("status", "")).startswith("starting"))
+    STATS["active"] = active
+    STATS["offline"] = max(0, len(accs) - active)
+    STATS["running"] = sum((s.get("active_sessions") or 0) for s in ACCOUNT_STATE.values())
     STATS["max_matches"] = int(SETTINGS.get("max_matches") or 0)
 
 # ═══════════════════════════════════════════════════════════════════════
-#  WEB SERVER
+#  WEB DASHBOARD
 # ═══════════════════════════════════════════════════════════════════════
 DASHBOARD_HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>FREXY CRAFLAND UDP — Bulk Match Launcher</title>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FREXY CRAFLAND UDP</title>
 <style>
 *{margin:0;padding:0;box-sizing:border-box}
-body{
-  font-family:'Segoe UI',system-ui,sans-serif;
-  background:#0a0a12;color:#e8e8f0;
-  min-height:100vh;overflow-x:hidden;
-}
-body::before{
-  content:'';position:fixed;inset:-50%;z-index:-1;
-  background:conic-gradient(from 0deg,
-    #ff004c,#ff8a00,#ffe600,#00ff88,
-    #00c3ff,#7a00ff,#ff004c);
-  opacity:0.14;animation:spin 18s linear infinite;
-  filter:blur(80px);
-}
+body{font-family:'Segoe UI',system-ui,sans-serif;background:#0a0a12;color:#e8e8f0;min-height:100vh}
+body::before{content:'';position:fixed;inset:-50%;z-index:-1;background:conic-gradient(from 0deg,#ff004c,#ff8a00,#ffe600,#00ff88,#00c3ff,#7a00ff,#ff004c);opacity:.14;animation:spin 18s linear infinite;filter:blur(80px)}
 @keyframes spin{to{transform:rotate(360deg)}}
-@keyframes rgbtext{
-  0%{color:#ff004c;text-shadow:0 0 18px #ff004c}
-  25%{color:#ffe600;text-shadow:0 0 18px #ffe600}
-  50%{color:#00ff88;text-shadow:0 0 18px #00ff88}
-  75%{color:#00c3ff;text-shadow:0 0 18px #00c3ff}
-  100%{color:#ff004c;text-shadow:0 0 18px #ff004c}
-}
-@keyframes rgbborder{
-  0%{border-color:#ff004c;box-shadow:0 0 22px #ff004c55}
-  25%{border-color:#ffe600;box-shadow:0 0 22px #ffe60055}
-  50%{border-color:#00ff88;box-shadow:0 0 22px #00ff8855}
-  75%{border-color:#00c3ff;box-shadow:0 0 22px #00c3ff55}
-  100%{border-color:#ff004c;box-shadow:0 0 22px #ff004c55}
-}
+@keyframes rgbtext{0%{color:#ff004c;text-shadow:0 0 18px #ff004c}25%{color:#ffe600;text-shadow:0 0 18px #ffe600}50%{color:#00ff88;text-shadow:0 0 18px #00ff88}75%{color:#00c3ff;text-shadow:0 0 18px #00c3ff}100%{color:#ff004c;text-shadow:0 0 18px #ff004c}}
+@keyframes rgbborder{0%{border-color:#ff004c}25%{border-color:#ffe600}50%{border-color:#00ff88}75%{border-color:#00c3ff}100%{border-color:#ff004c}}
 .container{max-width:1400px;margin:0 auto;padding:20px}
-.header{text-align:center;padding:28px 0 18px}
-.title{
-  font-size:2.5rem;font-weight:900;letter-spacing:2px;
-  animation:rgbtext 6s linear infinite;
-}
-.subtitle{margin-top:6px;color:#9aa3b2;letter-spacing:4px;
-  font-size:.82rem;text-transform:uppercase}
-.powered{margin-top:10px;font-weight:800;letter-spacing:3px;
-  animation:rgbtext 4s linear infinite;font-size:1rem}
-
-.stats-grid{
-  display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));
-  gap:14px;margin:22px 0;
-}
-.stat-card{
-  background:rgba(22,24,38,0.85);backdrop-filter:blur(12px);
-  border:2px solid #2a2e44;border-radius:14px;padding:16px;
-  text-align:center;animation:rgbborder 8s linear infinite;
-  transition:transform .25s;
-}
-.stat-card:hover{transform:translateY(-3px)}
-.stat-label{color:#8a92a6;font-size:.73rem;letter-spacing:1.4px;
-  text-transform:uppercase;font-weight:600}
-.stat-value{font-size:1.95rem;font-weight:800;margin-top:6px;
-  animation:rgbtext 5s linear infinite}
-
-.grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px}
-@media(max-width:900px){.grid2{grid-template-columns:1fr}}
-
-.panel{
-  background:rgba(22,24,38,0.85);backdrop-filter:blur(12px);
-  border:1px solid #2a2e44;border-radius:14px;padding:18px;
-  margin-bottom:16px;
-}
-.panel h2{font-size:1.05rem;margin-bottom:12px;color:#cfd6e6;
-  letter-spacing:1px;text-transform:uppercase;border-left:4px solid #00c3ff;
-  padding-left:10px}
-
-input,textarea,select{
-  width:100%;background:#0f1220;border:1px solid #2a2e44;
-  color:#e8e8f0;padding:10px 12px;border-radius:8px;
-  font-size:.9rem;outline:none;transition:.2s;
-  font-family:inherit;
-}
-input:focus,textarea:focus,select:focus{
-  border-color:#00c3ff;box-shadow:0 0 0 2px #00c3ff33;
-}
-label{font-size:.75rem;color:#8a92a6;display:block;
-  margin:8px 0 4px;text-transform:uppercase;letter-spacing:1px}
-
-.btn{
-  border:none;padding:10px 18px;border-radius:8px;font-weight:700;
-  cursor:pointer;font-size:.85rem;letter-spacing:.5px;
-  transition:.2s;color:#fff;text-transform:uppercase;
-}
-.btn:hover{transform:translateY(-2px);filter:brightness(1.15)}
-.btn:active{transform:translateY(0)}
-.btn-green{background:linear-gradient(135deg,#00c853,#00e676)}
-.btn-red{background:linear-gradient(135deg,#d50000,#ff1744)}
-.btn-blue{background:linear-gradient(135deg,#0091ea,#00b0ff)}
-.btn-yellow{background:linear-gradient(135deg,#ff8f00,#ffc107);color:#1a1a1a}
-.btn-purple{background:linear-gradient(135deg,#7c4dff,#b388ff)}
-.btn-sm{padding:6px 10px;font-size:.72rem}
+.header{text-align:center;padding:22px 0 14px}
+.title{font-size:2.4rem;font-weight:900;letter-spacing:2px;animation:rgbtext 6s linear infinite}
+.subtitle{margin-top:6px;color:#9aa3b2;letter-spacing:4px;font-size:.8rem;text-transform:uppercase}
+.powered{margin-top:8px;font-weight:800;letter-spacing:3px;animation:rgbtext 4s linear infinite;font-size:.95rem}
+.stats-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:12px;margin:18px 0}
+.stat-card{background:rgba(22,24,38,.85);border:2px solid #2a2e44;border-radius:14px;padding:14px;text-align:center;animation:rgbborder 8s linear infinite}
+.stat-label{color:#8a92a6;font-size:.72rem;letter-spacing:1.2px;text-transform:uppercase;font-weight:600}
+.stat-value{font-size:1.85rem;font-weight:800;margin-top:5px;animation:rgbtext 5s linear infinite}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px}@media(max-width:900px){.grid2{grid-template-columns:1fr}}
+.panel{background:rgba(22,24,38,.85);border:1px solid #2a2e44;border-radius:14px;padding:18px;margin-bottom:16px}
+.panel h2{font-size:1rem;margin-bottom:12px;color:#cfd6e6;letter-spacing:1px;text-transform:uppercase;border-left:4px solid #00c3ff;padding-left:10px}
+input{width:100%;background:#0f1220;border:1px solid #2a2e44;color:#e8e8f0;padding:10px 12px;border-radius:8px;font-size:.9rem;outline:none}
+input:focus{border-color:#00c3ff}
+label{font-size:.73rem;color:#8a92a6;display:block;margin:8px 0 4px;text-transform:uppercase;letter-spacing:1px}
+.btn{border:none;padding:10px 16px;border-radius:8px;font-weight:700;cursor:pointer;font-size:.82rem;color:#fff;text-transform:uppercase}
+.btn:hover{filter:brightness(1.15)}
+.btn-green{background:linear-gradient(135deg,#00c853,#00e676)}.btn-red{background:linear-gradient(135deg,#d50000,#ff1744)}
+.btn-blue{background:linear-gradient(135deg,#0091ea,#00b0ff)}.btn-yellow{background:linear-gradient(135deg,#ff8f00,#ffc107);color:#1a1a1a}
+.btn-purple{background:linear-gradient(135deg,#7c4dff,#b388ff)}.btn-sm{padding:6px 10px;font-size:.72rem}
 .row{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
-
-.map-chips{
-  display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;
-  min-height:32px;padding:6px;background:#0f1220;
-  border:1px solid #2a2e44;border-radius:8px;align-items:center;
-}
-.map-chip{
-  display:inline-flex;align-items:center;gap:6px;
-  background:#1c2238;border:1px solid #00c3ff66;color:#00e5ff;
-  padding:4px 10px;border-radius:16px;font-size:.78rem;font-weight:600;
-}
-.map-chip button{
-  background:none;border:none;color:#ff5470;cursor:pointer;
-  font-weight:900;font-size:.9rem;line-height:1;padding:0 2px;
-}
-
+.map-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;min-height:34px;padding:6px;background:#0f1220;border:1px solid #2a2e44;border-radius:8px;align-items:center}
+.map-chip{display:inline-flex;align-items:center;gap:6px;background:#1c2238;border:1px solid #00c3ff66;color:#00e5ff;padding:4px 10px;border-radius:16px;font-size:.78rem;font-weight:600}
+.map-chip button{background:none;border:none;color:#ff5470;cursor:pointer;font-weight:900;font-size:.9rem}
 .acc-table{width:100%;border-collapse:collapse;font-size:.82rem}
-.acc-table th{
-  background:#151829;color:#8a92a6;text-align:left;padding:10px 8px;
-  font-size:.72rem;text-transform:uppercase;letter-spacing:1px;
-  border-bottom:2px solid #2a2e44;position:sticky;top:0;
-}
+.acc-table th{background:#151829;color:#8a92a6;text-align:left;padding:10px 8px;font-size:.72rem;text-transform:uppercase;border-bottom:2px solid #2a2e44;position:sticky;top:0}
 .acc-table td{padding:9px 8px;border-bottom:1px solid #1b1e2e}
-.acc-table tr:hover{background:#15182955}
-.status-badge{
-  display:inline-block;padding:3px 9px;border-radius:20px;
-  font-size:.7rem;font-weight:700;letter-spacing:.5px;
-}
-.st-idle{background:#2a2e44;color:#a0a8b8}
-.st-running{background:#00b0ff33;color:#00c3ff}
-.st-joined{background:#00e67633;color:#00ff88}
-.st-error{background:#ff174433;color:#ff5470}
-.st-stopped{background:#5b3a8f44;color:#b388ff}
-.st-attempt{background:#ffc10733;color:#ffc107}
-
-.logs-box{
-  background:#05060d;border:1px solid #2a2e44;border-radius:10px;
-  height:360px;overflow-y:auto;padding:12px;
-  font-family:'Consolas','Monaco',monospace;font-size:.78rem;
-  line-height:1.55;
-}
-.log-line{padding:1px 0;white-space:pre-wrap;word-break:break-all}
-.log-OK{color:#00ff88}
-.log-i{color:#00c3ff}
-.log-!{color:#ffc107}
-.log--{color:#ff5470}
-.log-HDR{color:#b388ff;font-weight:700}
-.log-default{color:#c8cfdf}
-
-.toast{
-  position:fixed;top:20px;right:20px;padding:14px 20px;
-  background:#1a1d2e;border-left:4px solid #00c3ff;
-  border-radius:8px;color:#e8e8f0;font-size:.88rem;
-  z-index:999;box-shadow:0 10px 40px #00000088;
-  animation:slideIn .3s ease;
-}
-.toast.err{border-left-color:#ff1744}
-.toast.ok{border-left-color:#00e676}
-@keyframes slideIn{from{transform:translateX(120%)}to{transform:translateX(0)}}
-
-.scroll-y{max-height:420px;overflow-y:auto}
-::-webkit-scrollbar{width:8px;height:8px}
-::-webkit-scrollbar-track{background:#0f1220}
-::-webkit-scrollbar-thumb{background:#2a2e44;border-radius:4px}
-::-webkit-scrollbar-thumb:hover{background:#00c3ff55}
-
-.upload-zone{
-  border:2px dashed #2a2e44;border-radius:10px;padding:18px;
-  text-align:center;cursor:pointer;transition:.2s;margin-top:12px;
-}
-.upload-zone:hover{border-color:#00c3ff;background:#00c3ff11}
-.upload-zone.drag{border-color:#00e676;background:#00e67611}
-
-.footer{text-align:center;padding:24px 0;color:#5a6078;
-  font-size:.8rem;letter-spacing:1px}
-.footer span{animation:rgbtext 5s linear infinite;font-weight:800}
+.status-badge{display:inline-block;padding:3px 9px;border-radius:20px;font-size:.7rem;font-weight:700}
+.st-idle{background:#2a2e44;color:#a0a8b8}.st-running{background:#00b0ff33;color:#00c3ff}.st-joined{background:#00e67633;color:#00ff88}
+.st-error{background:#ff174433;color:#ff5470}.st-stopped{background:#5b3a8f44;color:#b388ff}.st-attempt{background:#ffc10733;color:#ffc107}
+.logs-box{background:#05060d;border:1px solid #2a2e44;border-radius:10px;height:340px;overflow-y:auto;padding:12px;font-family:monospace;font-size:.78rem;line-height:1.5}
+.log-OK{color:#00ff88}.log-i{color:#00c3ff}.log-\!{color:#ffc107}.log--{color:#ff5470}.log-default{color:#c8cfdf}
+.toast{position:fixed;top:20px;right:20px;padding:12px 18px;background:#1a1d2e;border-left:4px solid #00c3ff;border-radius:8px;z-index:999}
+.toast.err{border-left-color:#ff1744}.toast.ok{border-left-color:#00e676}
+.scroll-y{max-height:380px;overflow-y:auto}
+.upload-zone{border:2px dashed #2a2e44;border-radius:10px;padding:16px;text-align:center;cursor:pointer;margin-top:12px}
+.footer{text-align:center;padding:20px 0;color:#5a6078;font-size:.8rem}
 </style>
 </head>
 <body>
@@ -1722,88 +1183,54 @@ label{font-size:.75rem;color:#8a92a6;display:block;
     <div class="subtitle">Ultra Fast · Unlimited · Multi-Map</div>
     <div class="powered">POWERED BY FREXY CRAFLAND UDP</div>
   </div>
-
-  <div class="stats-grid" id="statsGrid">
-    <div class="stat-card"><div class="stat-label">Total Accounts</div>
-      <div class="stat-value" id="s-total">0</div></div>
-    <div class="stat-card"><div class="stat-label">Active</div>
-      <div class="stat-value" id="s-active">0</div></div>
-    <div class="stat-card"><div class="stat-label">Running Now</div>
-      <div class="stat-value" id="s-running">0</div></div>
-    <div class="stat-card"><div class="stat-label">Total Joined</div>
-      <div class="stat-value" id="s-joined">0</div></div>
-    <div class="stat-card"><div class="stat-label">Matches Played</div>
-      <div class="stat-value" id="s-finished">0</div></div>
-    <div class="stat-card"><div class="stat-label">Offline</div>
-      <div class="stat-value" id="s-offline">0</div></div>
-    <div class="stat-card"><div class="stat-label">Failed</div>
-      <div class="stat-value" id="s-failed">0</div></div>
-    <div class="stat-card"><div class="stat-label">Match Limit</div>
-      <div class="stat-value" id="s-max">∞</div></div>
+  <div class="stats-grid">
+    <div class="stat-card"><div class="stat-label">Total Accounts</div><div class="stat-value" id="s-total">0</div></div>
+    <div class="stat-card"><div class="stat-label">Active</div><div class="stat-value" id="s-active">0</div></div>
+    <div class="stat-card"><div class="stat-label">Running Now</div><div class="stat-value" id="s-running">0</div></div>
+    <div class="stat-card"><div class="stat-label">Total Joined</div><div class="stat-value" id="s-joined">0</div></div>
+    <div class="stat-card"><div class="stat-label">Matches Played</div><div class="stat-value" id="s-finished">0</div></div>
+    <div class="stat-card"><div class="stat-label">Offline</div><div class="stat-value" id="s-offline">0</div></div>
+    <div class="stat-card"><div class="stat-label">Failed</div><div class="stat-value" id="s-failed">0</div></div>
+    <div class="stat-card"><div class="stat-label">Match Limit</div><div class="stat-value" id="s-max">∞</div></div>
   </div>
-
   <div class="grid2">
     <div class="panel">
       <h2>⚙️ Settings & Multi-Map</h2>
-      <label>Add Map Code (multiple supported, comma or newline allowed)</label>
+      <label>Add Map Code (multiple supported)</label>
       <div style="display:flex;gap:8px">
         <input id="set-map-input" placeholder="e.g. B01013 or #FREEFIRE.../1" style="flex:1">
         <button class="btn btn-purple" onclick="addMapCode()">➕ Add</button>
-        <button class="btn btn-red btn-sm" onclick="clearMapCodes()" title="Clear all maps">🗑️</button>
+        <button class="btn btn-red btn-sm" onclick="clearMapCodes()">🗑️</button>
       </div>
-      <div class="map-chips" id="mapChips">
-        <span style="color:#5a6078;font-size:.78rem">Default BR (Q07D64)</span>
-      </div>
-
+      <div class="map-chips" id="mapChips"><span style="color:#5a6078;font-size:.78rem">Default BR (Q07D64)</span></div>
       <div class="row">
-        <div style="flex:1;min-width:110px">
-          <label>Rejoin Delay (s)</label>
-          <input id="set-delay" type="number" step="0.1" min="0" value="0.1">
-        </div>
-        <div style="flex:1;min-width:110px">
-          <label>Max Limit (0 = ∞)</label>
-          <input id="set-max" type="number" min="0" value="0">
-        </div>
-        <div style="flex:1;min-width:110px">
-          <label>Match Lifetime (s)</label>
-          <input id="set-lifetime" type="number" min="10" value="600">
-        </div>
+        <div style="flex:1"><label>Rejoin Delay (s)</label><input id="set-delay" type="number" step="0.1" min="0" value="0.2"></div>
+        <div style="flex:1"><label>Max Limit (0 = ∞)</label><input id="set-max" type="number" min="0" value="0"></div>
+        <div style="flex:1"><label>Match Lifetime (s)</label><input id="set-lifetime" type="number" min="10" value="600"></div>
       </div>
       <div class="row">
-        <button class="btn btn-blue" onclick="saveSettings()">💾 Save Settings</button>
+        <button class="btn btn-blue" onclick="saveSettings()">💾 Save</button>
         <button class="btn btn-green" onclick="startAll()">▶ Start All</button>
         <button class="btn btn-red" onclick="stopAll()">⏹ Stop All</button>
       </div>
     </div>
-
     <div class="panel">
       <h2>➕ Add Account</h2>
       <div class="row">
-        <div style="flex:2;min-width:160px">
-          <label>UID</label>
-          <input id="add-uid" placeholder="8423655067">
-        </div>
-        <div style="flex:2;min-width:160px">
-          <label>Password</label>
-          <input id="add-pwd" placeholder="AGS-...">
-        </div>
+        <div style="flex:1"><label>UID</label><input id="add-uid" placeholder="8423655067"></div>
+        <div style="flex:1"><label>Password</label><input id="add-pwd" placeholder="AGS-..."></div>
       </div>
       <div class="row">
         <button class="btn btn-green" onclick="addAccount()">➕ Add</button>
         <button class="btn btn-purple" onclick="document.getElementById('fileInput').click()">📁 Upload JSON</button>
         <input id="fileInput" type="file" accept=".json,.txt" style="display:none" onchange="uploadFile(event)">
       </div>
-      <div class="upload-zone" id="uploadZone"
-           onclick="document.getElementById('fileInput').click()"
-           ondragover="event.preventDefault();this.classList.add('drag')"
-           ondragleave="this.classList.remove('drag')"
-           ondrop="dropFile(event)">
-        📁 Drop JSON / TXT file here, or click to browse<br>
-        <small style="color:#5a6078">Auto-format supported (array, {accounts:[]}, or uid:pass)</small>
+      <div class="upload-zone" onclick="document.getElementById('fileInput').click()"
+           ondragover="event.preventDefault()" ondrop="dropFile(event)">
+        📁 Drop JSON / TXT file here, or click to browse
       </div>
     </div>
   </div>
-
   <div class="panel">
     <h2>👥 Accounts (<span id="accCount">0</span>)</h2>
     <div class="row" style="margin-bottom:10px">
@@ -1815,332 +1242,122 @@ label{font-size:.75rem;color:#8a92a6;display:block;
     </div>
     <div class="scroll-y">
       <table class="acc-table">
-        <thead>
-          <tr>
-            <th>UID</th><th>Status</th><th>Map</th><th>Entity</th>
-            <th>Joined</th><th>Matches Played</th><th>Actions</th>
-          </tr>
-        </thead>
-        <tbody id="accBody">
-          <tr><td colspan="7" style="text-align:center;color:#5a6078;padding:20px">
-            No accounts loaded</td></tr>
-        </tbody>
+        <thead><tr><th>UID</th><th>Status</th><th>Map</th><th>Entity</th><th>Joined</th><th>Matches Played</th><th>Actions</th></tr></thead>
+        <tbody id="accBody"><tr><td colspan="7" style="text-align:center;color:#5a6078;padding:20px">No accounts loaded</td></tr></tbody>
       </table>
     </div>
   </div>
-
   <div class="panel">
-    <h2>📜 Live Logs
-      <button class="btn btn-red btn-sm" style="float:right;margin-top:-4px"
-              onclick="clearLogs()">🗑️ Clear Logs</button>
-    </h2>
+    <h2>📜 Live Logs <button class="btn btn-red btn-sm" style="float:right;margin-top:-4px" onclick="clearLogs()">🗑️ Clear</button></h2>
     <div class="logs-box" id="logsBox"></div>
   </div>
-
-  <div class="footer">FREXY CRAFLAND UDP · <span>POWERED BY FREXY CRAFLAND UDP</span></div>
+  <div class="footer">FREXY CRAFLAND UDP · POWERED BY FREXY CRAFLAND UDP</div>
 </div>
-
 <script>
-const API = '';
-let lastLogCount = 0;
-let mapCodes = [];
-
-function toast(msg, type='info'){
-  const t = document.createElement('div');
-  t.className = 'toast ' + (type === 'err' ? 'err' : type === 'ok' ? 'ok' : '');
-  t.textContent = msg;
-  document.body.appendChild(t);
-  setTimeout(()=>{ t.style.opacity='0'; t.style.transition='.3s';
-    setTimeout(()=>t.remove(),300); }, 2800);
-}
-
-async function api(path, opts){
-  try{
-    const r = await fetch(API + path, opts);
-    return await r.json();
-  }catch(e){
-    toast('Network error: ' + e, 'err');
-    return {ok:false};
-  }
-}
-
+let lastLogCount=0, mapCodes=[];
+function toast(msg,t='info'){const d=document.createElement('div');d.className='toast '+(t==='err'?'err':t==='ok'?'ok':'');d.textContent=msg;document.body.appendChild(d);setTimeout(()=>d.remove(),2600)}
+async function api(p,o){try{return await(await fetch(p,o)).json()}catch(e){return{ok:false}}}
 function renderMapChips(){
-  const box = document.getElementById('mapChips');
-  if(!mapCodes.length){
-    box.innerHTML = '<span style="color:#5a6078;font-size:.78rem">Default BR (Q07D64)</span>';
-    return;
-  }
-  box.innerHTML = '';
-  mapCodes.forEach((code, idx) => {
-    const chip = document.createElement('span');
-    chip.className = 'map-chip';
-    chip.innerHTML = `<span>${code}</span><button onclick="removeMapCode(${idx})" title="Remove">×</button>`;
-    box.appendChild(chip);
-  });
+  const b=document.getElementById('mapChips');
+  if(!mapCodes.length){b.innerHTML='<span style="color:#5a6078;font-size:.78rem">Default BR (Q07D64)</span>';return}
+  b.innerHTML='';
+  mapCodes.forEach((c,i)=>{const s=document.createElement('span');s.className='map-chip';s.innerHTML=`<span>${c}</span><button onclick="removeMapCode(${i})">×</button>`;b.appendChild(s)});
 }
-
 function addMapCode(){
-  const inp = document.getElementById('set-map-input');
-  const raw = inp.value.trim();
-  if(!raw){ toast('Enter map code(s) first', 'err'); return; }
-  const parts = raw.split(/[\s,;]+/).map(s => s.trim()).filter(Boolean);
-  let added = 0;
-  for(const p of parts){
-    if(!mapCodes.includes(p)){
-      mapCodes.push(p);
-      added++;
-    }
-  }
-  inp.value = '';
-  renderMapChips();
-  saveSettings(true);
-  if(added) toast(`Added ${added} map code(s)`, 'ok');
+  const inp=document.getElementById('set-map-input'), raw=inp.value.trim();
+  if(!raw){toast('Enter map code','err');return}
+  raw.split(/[\s,;]+/).map(s=>s.trim()).filter(Boolean).forEach(p=>{if(!mapCodes.includes(p))mapCodes.push(p)});
+  inp.value=''; renderMapChips(); saveSettings(true);
 }
-
-function removeMapCode(idx){
-  mapCodes.splice(idx, 1);
-  renderMapChips();
-  saveSettings(true);
-}
-
-function clearMapCodes(){
-  mapCodes = [];
-  renderMapChips();
-  saveSettings(true);
-  toast('Map list cleared (using default Q07D64)', 'ok');
-}
-
+function removeMapCode(i){mapCodes.splice(i,1);renderMapChips();saveSettings(true)}
+function clearMapCodes(){mapCodes=[];renderMapChips();saveSettings(true)}
 async function loadSettings(){
-  const j = await api('/api/settings');
-  if(!j.ok) return;
-  mapCodes = Array.isArray(j.map_codes) ? j.map_codes : [];
-  renderMapChips();
-  document.getElementById('set-delay').value = j.rejoin_delay ?? 0.1;
-  document.getElementById('set-max').value = j.max_matches ?? 0;
-  document.getElementById('set-lifetime').value = j.lifetime ?? 600;
+  const j=await api('/api/settings'); if(!j.ok)return;
+  mapCodes=Array.isArray(j.map_codes)?j.map_codes:[]; renderMapChips();
+  document.getElementById('set-delay').value=j.rejoin_delay??0.2;
+  document.getElementById('set-max').value=j.max_matches??0;
+  document.getElementById('set-lifetime').value=j.lifetime??600;
 }
-
 async function loadStats(){
-  const j = await api('/api/stats');
-  if(!j.ok) return;
-  document.getElementById('s-total').textContent = j.total;
-  document.getElementById('s-active').textContent = j.active;
-  document.getElementById('s-joined').textContent = j.joined;
-  document.getElementById('s-offline').textContent = j.offline;
-  document.getElementById('s-running').textContent = j.running;
-  document.getElementById('s-finished').textContent = j.finished;
-  document.getElementById('s-failed').textContent = j.failed;
-  document.getElementById('s-max').textContent = (j.max_matches && j.max_matches > 0) ? j.max_matches : '∞';
+  const j=await api('/api/stats'); if(!j.ok)return;
+  ['total','active','joined','offline','running','finished','failed'].forEach(k=>document.getElementById('s-'+k).textContent=j[k]);
+  document.getElementById('s-max').textContent=(j.max_matches&&j.max_matches>0)?j.max_matches:'∞';
 }
-
 async function loadAccounts(){
-  const j = await api('/api/accounts');
-  if(!j.ok) return;
-  document.getElementById('accCount').textContent = j.accounts.length;
-  const tbody = document.getElementById('accBody');
-  if(j.accounts.length === 0){
-    tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:#5a6078;padding:20px">No accounts loaded</td></tr>';
-    return;
-  }
-  tbody.innerHTML = '';
+  const j=await api('/api/accounts'); if(!j.ok)return;
+  document.getElementById('accCount').textContent=j.accounts.length;
+  const tb=document.getElementById('accBody');
+  if(!j.accounts.length){tb.innerHTML='<tr><td colspan="7" style="text-align:center;color:#5a6078;padding:20px">No accounts loaded</td></tr>';return}
+  tb.innerHTML='';
   for(const a of j.accounts){
-    const st = a.state || {};
-    const status = st.status || 'idle';
-    let stCls = 'st-idle';
-    if(status.startsWith('starting')) stCls = 'st-attempt';
-    else if(status === 'running') stCls = 'st-running';
-    else if(status === 'joined') stCls = 'st-joined';
-    else if(status === 'stopped') stCls = 'st-stopped';
-    else if(status === 'error') stCls = 'st-error';
-    const tr = document.createElement('tr');
-    tr.innerHTML = `
-      <td><b>${a.uid}</b></td>
-      <td><span class="status-badge ${stCls}">${status}</span></td>
-      <td style="color:#00c3ff">${st.current_map || '—'}</td>
-      <td>${st.entity_id || '—'}</td>
-      <td>${st.matches_started || 0}</td>
-      <td><b style="color:#00ff88">${st.matches_finished || 0}</b></td>
-      <td>
-        <button class="btn btn-green btn-sm" onclick="accAction('${a.uid}','start')">▶</button>
-        <button class="btn btn-red btn-sm" onclick="accAction('${a.uid}','stop')">⏹</button>
-        <button class="btn btn-yellow btn-sm" onclick="accAction('${a.uid}','restart')">🔄</button>
-        <button class="btn btn-red btn-sm" onclick="accAction('${a.uid}','delete')">🗑️</button>
-      </td>
-    `;
-    tbody.appendChild(tr);
+    const st=a.state||{}, s=st.status||'idle';
+    let cls='st-idle';
+    if(s.startsWith('starting')||s==='cooldown')cls='st-attempt';
+    else if(s==='running')cls='st-running';else if(s==='joined')cls='st-joined';
+    else if(s==='stopped')cls='st-stopped';else if(s==='error')cls='st-error';
+    const tr=document.createElement('tr');
+    tr.innerHTML=`<td><b>${a.uid}</b></td><td><span class="status-badge ${cls}">${s}</span></td><td style="color:#00c3ff">${st.current_map||'—'}</td><td>${st.entity_id||'—'}</td><td>${st.matches_started||0}</td><td><b style="color:#00ff88">${st.matches_finished||0}</b></td><td><button class="btn btn-green btn-sm" onclick="accAction('${a.uid}','start')">▶</button> <button class="btn btn-red btn-sm" onclick="accAction('${a.uid}','stop')">⏹</button> <button class="btn btn-yellow btn-sm" onclick="accAction('${a.uid}','restart')">🔄</button> <button class="btn btn-red btn-sm" onclick="accAction('${a.uid}','delete')">🗑️</button></td>`;
+    tb.appendChild(tr);
   }
 }
-
 async function loadLogs(){
-  const j = await api('/api/logs?since=' + lastLogCount);
-  if(!j.ok) return;
-  if(j.total < lastLogCount){
-    document.getElementById('logsBox').innerHTML = '';
-    lastLogCount = 0;
-  }
-  const box = document.getElementById('logsBox');
+  const j=await api('/api/logs?since='+lastLogCount); if(!j.ok)return;
+  const box=document.getElementById('logsBox');
+  if(j.total<lastLogCount){box.innerHTML='';lastLogCount=0}
   for(const line of j.logs){
-    const div = document.createElement('div');
-    let cls = 'log-default';
-    const m = line.match(/\[(HDR|OK|i|!|-)\]/);
-    if(m){
-      if(m[1] === 'OK') cls = 'log-OK';
-      else if(m[1] === 'i') cls = 'log-i';
-      else if(m[1] === '!') cls = 'log-!';
-      else if(m[1] === '-') cls = 'log--';
-      else if(m[1] === 'HDR') cls = 'log-HDR';
-    }
-    div.className = 'log-line ' + cls;
-    div.textContent = line;
-    box.appendChild(div);
+    const d=document.createElement('div'), m=line.match(/\[(OK|i|!|-)\]/);
+    let cls='log-default';
+    if(m){cls=m[1]==='OK'?'log-OK':m[1]==='i'?'log-i':m[1]==='!'?'log-!':'log--'}
+    d.className=cls; d.textContent=line; box.appendChild(d);
   }
-  if(j.logs.length){
-    lastLogCount = j.total;
-    box.scrollTop = box.scrollHeight;
-  }
+  if(j.logs.length){lastLogCount=j.total;box.scrollTop=box.scrollHeight}
 }
-
-async function clearLogs(){
-  await api('/api/logs/clear', {method:'POST'});
-  document.getElementById('logsBox').innerHTML = '';
-  lastLogCount = 0;
-  toast('Logs cleared', 'ok');
-}
-
+async function clearLogs(){await api('/api/logs/clear',{method:'POST'});document.getElementById('logsBox').innerHTML='';lastLogCount=0}
 async function saveSettings(silent=false){
-  const pending = document.getElementById('set-map-input').value.trim();
-  if(pending){
-    for(const p of pending.split(/[\s,;]+/).map(s=>s.trim()).filter(Boolean)){
-      if(!mapCodes.includes(p)) mapCodes.push(p);
-    }
-    document.getElementById('set-map-input').value = '';
-    renderMapChips();
-  }
-  const body = {
-    map_codes: mapCodes,
-    map_code: mapCodes.join(','),
-    rejoin_delay: Math.max(0, parseFloat(document.getElementById('set-delay').value) || 0),
-    max_matches: Math.max(0, parseInt(document.getElementById('set-max').value) || 0),
-    lifetime: Math.max(10, parseFloat(document.getElementById('set-lifetime').value) || 600),
-  };
-  const j = await api('/api/settings', {
-    method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify(body)
-  });
-  if(j.ok){
-    if(!silent) toast('Settings saved', 'ok');
-    loadStats();
-  } else toast('Save failed', 'err');
+  const p=document.getElementById('set-map-input').value.trim();
+  if(p){p.split(/[\s,;]+/).map(x=>x.trim()).filter(Boolean).forEach(x=>{if(!mapCodes.includes(x))mapCodes.push(x)});document.getElementById('set-map-input').value='';renderMapChips()}
+  const j=await api('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+    map_codes:mapCodes,map_code:mapCodes.join(','),
+    rejoin_delay:Math.max(0,parseFloat(document.getElementById('set-delay').value)||0),
+    max_matches:Math.max(0,parseInt(document.getElementById('set-max').value)||0),
+    lifetime:Math.max(10,parseFloat(document.getElementById('set-lifetime').value)||600)
+  })});
+  if(j.ok){if(!silent)toast('Saved','ok');loadStats()}
 }
-
-async function startAll(){
-  await saveSettings(true);
-  const j = await api('/api/start_all', {method:'POST'});
-  if(j.ok) toast('Starting all accounts', 'ok');
-  else toast('Start failed', 'err');
-}
-
-async function stopAll(){
-  const j = await api('/api/stop_all', {method:'POST'});
-  if(j.ok) toast('Stopping all accounts', 'ok');
-}
-
-async function restartAll(){
-  await saveSettings(true);
-  const j = await api('/api/restart_all', {method:'POST'});
-  if(j.ok) toast('Restarting all accounts', 'ok');
-}
-
-async function deleteAll(){
-  if(!confirm('Delete ALL accounts?')) return;
-  const j = await api('/api/delete_all', {method:'POST'});
-  if(j.ok){ toast('All accounts deleted', 'ok'); loadAccounts(); loadStats(); }
-}
-
+async function startAll(){await saveSettings(true);const j=await api('/api/start_all',{method:'POST'});if(j.ok)toast('Started all','ok')}
+async function stopAll(){const j=await api('/api/stop_all',{method:'POST'});if(j.ok)toast('Stopped all')}
+async function restartAll(){await saveSettings(true);const j=await api('/api/restart_all',{method:'POST'});if(j.ok)toast('Restarting all','ok')}
+async function deleteAll(){if(!confirm('Delete ALL?'))return;await api('/api/delete_all',{method:'POST'});loadAccounts();loadStats()}
 async function addAccount(){
-  const uid = document.getElementById('add-uid').value.trim();
-  const pwd = document.getElementById('add-pwd').value.trim();
-  if(!uid || !pwd){ toast('UID & password required', 'err'); return; }
-  const j = await api('/api/account/add', {
-    method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({uid, password: pwd})
-  });
-  if(j.ok){
-    toast('Account added', 'ok');
-    document.getElementById('add-uid').value = '';
-    document.getElementById('add-pwd').value = '';
-    loadAccounts(); loadStats();
-  } else toast(j.error || 'Add failed', 'err');
+  const uid=document.getElementById('add-uid').value.trim(), pwd=document.getElementById('add-pwd').value.trim();
+  if(!uid||!pwd)return toast('UID & password required','err');
+  const j=await api('/api/account/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid,password:pwd})});
+  if(j.ok){toast('Added','ok');document.getElementById('add-uid').value='';document.getElementById('add-pwd').value='';loadAccounts();loadStats()}
+  else toast(j.error||'Failed','err');
 }
-
-async function accAction(uid, action){
-  if(action === 'delete'){
-    if(!confirm('Delete ' + uid + '?')) return;
-  }
-  if(action === 'start' || action === 'restart'){
-    await saveSettings(true);
-  }
-  const j = await api('/api/account/' + encodeURIComponent(uid) + '/' + action, {method:'POST'});
-  if(j.ok) toast(action + ' → ' + uid, 'ok');
-  else toast(j.error || 'Action failed', 'err');
-  loadAccounts(); loadStats();
+async function accAction(uid,act){
+  if(act==='delete'&&!confirm('Delete '+uid+'?'))return;
+  if(act==='start'||act==='restart')await saveSettings(true);
+  const j=await api('/api/account/'+encodeURIComponent(uid)+'/'+act,{method:'POST'});
+  if(j.ok)toast(act+' → '+uid,'ok'); loadAccounts(); loadStats();
 }
-
-async function uploadFile(ev){
-  const file = ev.target.files[0];
-  if(!file) return;
-  await uploadFileObj(file);
-  ev.target.value = '';
-}
-
-async function dropFile(ev){
-  ev.preventDefault();
-  document.getElementById('uploadZone').classList.remove('drag');
-  const file = ev.dataTransfer.files[0];
-  if(!file) return;
-  await uploadFileObj(file);
-}
-
+async function uploadFile(e){const f=e.target.files[0];if(f)await uploadFileObj(f);e.target.value=''}
+async function dropFile(e){e.preventDefault();const f=e.dataTransfer.files[0];if(f)await uploadFileObj(f)}
 async function uploadFileObj(file){
-  const text = await file.text();
-  let data;
-  try{
-    data = JSON.parse(text);
-  }catch(e){
-    const lines = text.split(/\r?\n/).filter(x => x.trim());
-    data = lines.map(l => {
-      const parts = l.split(/[:,\s|]+/);
-      return parts.length >= 2 ? {uid: parts[0], password: parts[1]} : null;
-    }).filter(Boolean);
-  }
-  if(!Array.isArray(data)){
-    if(data && typeof data === 'object' && Array.isArray(data.accounts))
-      data = data.accounts;
-    else { toast('Invalid file format', 'err'); return; }
-  }
-  const j = await api('/api/accounts/upload', {
-    method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({accounts: data})
-  });
-  if(j.ok){
-    toast('Uploaded ' + j.added + ' accounts', 'ok');
-    loadAccounts(); loadStats();
-  } else toast(j.error || 'Upload failed', 'err');
+  const t=await file.text(); let data;
+  try{data=JSON.parse(t)}catch(e){data=t.split(/\r?\n/).filter(x=>x.trim()).map(l=>{const p=l.split(/[:,\s|]+/);return p.length>=2?{uid:p[0],password:p[1]}:null}).filter(Boolean)}
+  if(!Array.isArray(data)){if(data&&Array.isArray(data.accounts))data=data.accounts;else return toast('Invalid file','err')}
+  const j=await api('/api/accounts/upload',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({accounts:data})});
+  if(j.ok){toast('Uploaded '+j.added,'ok');loadAccounts();loadStats()}
 }
-
-setInterval(loadStats, 1500);
-setInterval(loadAccounts, 2000);
-setInterval(loadLogs, 1200);
-
+setInterval(loadStats,1500); setInterval(loadAccounts,2000); setInterval(loadLogs,1200);
 loadSettings(); loadStats(); loadAccounts(); loadLogs();
 </script>
-</body>
-</html>
+</body></html>
 """
 
 class DashboardHandler(BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
+    def log_message(self, *args): pass
 
     def _json(self, obj, status=200):
         data = json.dumps(obj).encode()
@@ -2161,228 +1378,128 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def _read_json(self):
         ln = int(self.headers.get("Content-Length", 0))
-        if ln <= 0:
-            return {}
-        try:
-            return json.loads(self.rfile.read(ln).decode())
-        except Exception:
-            return {}
+        if ln <= 0: return {}
+        try: return json.loads(self.rfile.read(ln).decode())
+        except Exception: return {}
 
     def do_GET(self):
         parsed = urlparse(self.path)
-        path = parsed.path
-        if path in ("/", "/index.html"):
-            self._html(DASHBOARD_HTML)
-            return
-        if path == "/api/stats":
-            refresh_stats()
-            self._json({"ok": True, **STATS})
-            return
-        if path == "/api/accounts":
+        p = parsed.path
+        if p in ("/", "/index.html"): self._html(DASHBOARD_HTML); return
+        if p == "/api/stats": refresh_stats(); self._json({"ok": True, **STATS}); return
+        if p == "/api/accounts":
             accs = load_accounts()
-            out = []
-            for a in accs:
-                st = ACCOUNT_STATE.get(a["uid"], {})
-                out.append({"uid": a["uid"], "state": st})
-            self._json({"ok": True, "accounts": out})
+            self._json({"ok": True, "accounts": [{"uid": a["uid"], "state": ACCOUNT_STATE.get(a["uid"], {})} for a in accs]})
             return
-        if path == "/api/logs":
-            since = 0
+        if p == "/api/logs":
             qs = parse_qs(parsed.query)
-            if "since" in qs:
-                try: since = int(qs["since"][0])
-                except: since = 0
-            with LOG_LOCK:
-                all_logs = list(LOG_BUFFER)
+            try: since = int(qs.get("since", [0])[0])
+            except Exception: since = 0
+            with LOG_LOCK: all_logs = list(LOG_BUFFER)
             total = len(all_logs)
-            logs = all_logs[since:] if since <= total else all_logs
-            self._json({"ok": True, "logs": logs, "total": total})
+            self._json({"ok": True, "logs": all_logs[since:] if since <= total else all_logs, "total": total})
             return
-        if path == "/api/settings":
-            self._json({"ok": True, **SETTINGS})
-            return
+        if p == "/api/settings": self._json({"ok": True, **SETTINGS}); return
         self._json({"ok": False, "error": "not found"}, 404)
 
     def do_POST(self):
-        parsed = urlparse(self.path)
-        path = parsed.path
-
-        if path == "/api/settings":
+        p = urlparse(self.path).path
+        if p == "/api/settings":
             body = self._read_json()
             if "map_codes" in body or "map_code" in body:
-                codes = parse_map_codes_list(
-                    raw_codes=body.get("map_codes"),
-                    raw_text=body.get("map_code", ""),
-                )
-                SETTINGS["map_codes"] = codes
-                SETTINGS["map_code"] = ",".join(codes)
-                _MAP_CACHE.clear()
+                codes = parse_map_codes_list(body.get("map_codes"), body.get("map_code", ""))
+                SETTINGS["map_codes"] = codes; SETTINGS["map_code"] = ",".join(codes); _MAP_CACHE.clear()
             for k in ("rejoin_delay", "max_matches", "lifetime"):
                 if k in body:
                     try:
-                        val = float(body[k])
-                        SETTINGS[k] = int(val) if k == "max_matches" else val
-                    except Exception:
-                        pass
-            self._json({"ok": True, **SETTINGS})
-            return
-
-        if path == "/api/logs/clear":
-            with LOG_LOCK:
-                LOG_BUFFER.clear()
-            self._json({"ok": True})
-            return
-
-        if path == "/api/account/add":
+                        v = float(body[k])
+                        SETTINGS[k] = int(v) if k == "max_matches" else v
+                    except Exception: pass
+            self._json({"ok": True, **SETTINGS}); return
+        if p == "/api/logs/clear":
+            with LOG_LOCK: LOG_BUFFER.clear()
+            self._json({"ok": True}); return
+        if p == "/api/account/add":
             body = self._read_json()
-            uid = str(body.get("uid", "")).strip()
-            pwd = str(body.get("password", "")).strip()
-            if not uid or not pwd:
-                self._json({"ok": False, "error": "uid & password required"}, 400)
-                return
+            uid, pwd = str(body.get("uid", "")).strip(), str(body.get("password", "")).strip()
+            if not uid or not pwd: self._json({"ok": False, "error": "uid & password required"}, 400); return
             accs = load_accounts()
-            if any(a["uid"] == uid for a in accs):
-                self._json({"ok": False, "error": "uid already exists"}, 400)
-                return
-            accs.append({"uid": uid, "password": pwd})
-            save_accounts(accs)
-            self._json({"ok": True})
-            return
-
-        if path == "/api/accounts/upload":
-            body = self._read_json()
-            items = body.get("accounts", [])
-            if not isinstance(items, list):
-                self._json({"ok": False, "error": "invalid"}, 400)
-                return
-            accs = load_accounts()
-            existing = {a["uid"] for a in accs}
-            added = 0
+            if any(a["uid"] == uid for a in accs): self._json({"ok": False, "error": "uid already exists"}, 400); return
+            accs.append({"uid": uid, "password": pwd}); save_accounts(accs)
+            self._json({"ok": True}); return
+        if p == "/api/accounts/upload":
+            items = self._read_json().get("accounts", [])
+            if not isinstance(items, list): self._json({"ok": False, "error": "invalid"}, 400); return
+            accs = load_accounts(); existing = {a["uid"] for a in accs}; added = 0
             for e in items:
-                if not isinstance(e, dict):
-                    continue
+                if not isinstance(e, dict): continue
                 uid = str(e.get("uid") or e.get("user") or "").strip()
                 pwd = str(e.get("password") or e.get("pass") or "").strip()
-                if not uid or not pwd or uid in existing:
-                    continue
-                accs.append({"uid": uid, "password": pwd})
-                existing.add(uid)
-                added += 1
-            save_accounts(accs)
-            self._json({"ok": True, "added": added})
-            return
-
-        if path.startswith("/api/account/") and path.endswith(("/start", "/stop",
-                                                               "/restart",
-                                                               "/delete")):
-            parts = path.split("/")
-            if len(parts) < 5:
-                self._json({"ok": False, "error": "bad path"}, 400)
-                return
-            uid = unquote(parts[3])
-            action = parts[4]
-            self._handle_account_action(uid, action)
-            return
-
-        if path == "/api/start_all":
-            threading.Thread(target=self._start_all, daemon=True).start()
-            self._json({"ok": True})
-            return
-
-        if path == "/api/stop_all":
-            threading.Thread(target=self._stop_all, daemon=True).start()
-            self._json({"ok": True})
-            return
-
-        if path == "/api/restart_all":
-            threading.Thread(target=self._restart_all, daemon=True).start()
-            self._json({"ok": True})
-            return
-
-        if path == "/api/delete_all":
-            accs = load_accounts()
-            for a in accs:
-                self._stop_one(a["uid"])
-                ACCOUNT_STATE.pop(a["uid"], None)
-            save_accounts([])
-            self._json({"ok": True})
-            return
-
+                if uid and pwd and uid not in existing:
+                    accs.append({"uid": uid, "password": pwd}); existing.add(uid); added += 1
+            save_accounts(accs); self._json({"ok": True, "added": added}); return
+        if p.startswith("/api/account/") and p.endswith(("/start", "/stop", "/restart", "/delete")):
+            parts = p.split("/")
+            if len(parts) < 5: self._json({"ok": False, "error": "bad path"}, 400); return
+            self._handle_account_action(unquote(parts[3]), parts[4]); return
+        if p == "/api/start_all": threading.Thread(target=self._start_all, daemon=True).start(); self._json({"ok": True}); return
+        if p == "/api/stop_all": threading.Thread(target=self._stop_all, daemon=True).start(); self._json({"ok": True}); return
+        if p == "/api/restart_all": threading.Thread(target=self._restart_all, daemon=True).start(); self._json({"ok": True}); return
+        if p == "/api/delete_all":
+            for a in load_accounts(): self._stop_one(a["uid"]); ACCOUNT_STATE.pop(a["uid"], None)
+            save_accounts([]); self._json({"ok": True}); return
         self._json({"ok": False, "error": "not found"}, 404)
 
     def _handle_account_action(self, uid, action):
         accs = load_accounts()
         acc = next((a for a in accs if a["uid"] == uid), None)
-        if not acc:
-            self._json({"ok": False, "error": "account not found"}, 404)
-            return
-        try:
-            if action == "start":
-                self._start_one(acc["uid"], acc["password"])
-            elif action == "stop":
-                self._stop_one(uid)
-            elif action == "restart":
-                self._stop_one(uid)
-                time.sleep(0.3)
-                self._start_one(acc["uid"], acc["password"])
-            elif action == "delete":
-                self._stop_one(uid)
-                accs = [a for a in accs if a["uid"] != uid]
-                save_accounts(accs)
-                ACCOUNT_STATE.pop(uid, None)
-            self._json({"ok": True})
-        except Exception as e:
-            self._json({"ok": False, "error": str(e)}, 500)
+        if not acc: self._json({"ok": False, "error": "account not found"}, 404); return
+        if action == "start": self._start_one(acc["uid"], acc["password"])
+        elif action == "stop": self._stop_one(uid)
+        elif action == "restart": self._stop_one(uid); time.sleep(0.3); self._start_one(acc["uid"], acc["password"])
+        elif action == "delete":
+            self._stop_one(uid); save_accounts([a for a in accs if a["uid"] != uid]); ACCOUNT_STATE.pop(uid, None)
+        self._json({"ok": True})
 
     def _start_one(self, uid, pwd):
-        if uid in ACCOUNT_TASKS and not ACCOUNT_TASKS[uid].done():
-            info(f"[{uid}] Already running")
-            return
-        SETTINGS["running"] = True
-        runner = AccountRunner(uid, pwd)
-        ACCOUNT_RUNNERS[uid] = runner
-        ACCOUNT_TASKS[uid] = asyncio.run_coroutine_threadsafe(
-            runner.run(), MAIN_LOOP)
+        with RUNNER_LOCK:
+            fut = ACCOUNT_TASKS.get(uid)
+            if fut and not fut.done():
+                return
+            SETTINGS["running"] = True
+            runner = AccountRunner(uid, pwd)
+            ACCOUNT_RUNNERS[uid] = runner
+            ACCOUNT_TASKS[uid] = asyncio.run_coroutine_threadsafe(runner.run(), MAIN_LOOP)
 
     def _stop_one(self, uid):
-        runner = ACCOUNT_RUNNERS.pop(uid, None)
-        if runner:
-            MAIN_LOOP.call_soon_threadsafe(runner.stop.set)
-        fut = ACCOUNT_TASKS.pop(uid, None)
-        if fut and not fut.done():
-            MAIN_LOOP.call_soon_threadsafe(fut.cancel)
-        st = ACCOUNT_STATE.get(uid)
-        if st:
-            st["status"] = "stopped"
-            st["active_sessions"] = 0
+        with RUNNER_LOCK:
+            runner = ACCOUNT_RUNNERS.pop(uid, None)
+            if runner: MAIN_LOOP.call_soon_threadsafe(runner.stop.set)
+            fut = ACCOUNT_TASKS.pop(uid, None)
+            if fut and not fut.done(): MAIN_LOOP.call_soon_threadsafe(fut.cancel)
+            st = ACCOUNT_STATE.get(uid)
+            if st: st["status"] = "stopped"; st["active_sessions"] = 0
 
     def _start_all(self):
-        accs = load_accounts()
-        SETTINGS["running"] = True
-        for a in accs:
-            self._start_one(a["uid"], a["password"])
+        accs = load_accounts(); SETTINGS["running"] = True
+        for a in accs: self._start_one(a["uid"], a["password"])
         ok(f"Started {len(accs)} account(s) | Maps: {', '.join(c or 'Q07D64' for c in get_active_map_codes())}")
 
     def _stop_all(self):
         SETTINGS["running"] = False
-        for uid in list(set(ACCOUNT_TASKS.keys()) | set(ACCOUNT_RUNNERS.keys())):
-            self._stop_one(uid)
+        for uid in list(set(ACCOUNT_TASKS.keys()) | set(ACCOUNT_RUNNERS.keys())): self._stop_one(uid)
         info("All accounts stopped")
 
     def _restart_all(self):
-        self._stop_all()
-        time.sleep(0.5)
-        self._start_all()
+        self._stop_all(); time.sleep(0.5); self._start_all()
 
 # ═══════════════════════════════════════════════════════════════════════
 #  BOOT
 # ═══════════════════════════════════════════════════════════════════════
-def start_web_server(port=5000):
+def start_web_server(port):
     server = ThreadingHTTPServer(("0.0.0.0", port), DashboardHandler)
-    ok(f"Dashboard → http://localhost:{port}")
-    print(f"\n{'='*70}\n  🌐 DASHBOARD LIVE: http://localhost:{port}\n"
-          f"  POWERED BY FREXY CRAFLAND UDP\n{'='*70}\n")
-    threading.Timer(1.5, lambda: webbrowser.open(f"http://localhost:{port}")).start()
+    ok(f"Dashboard → http://0.0.0.0:{port}")
+    print(f"\n{'='*60}\n  FREXY CRAFLAND UDP LIVE ON PORT {port}\n{'='*60}\n", flush=True)
     server.serve_forever()
 
 def start_loop_thread(loop):
@@ -2391,14 +1508,10 @@ def start_loop_thread(loop):
 
 def main():
     global MAIN_LOOP, STOP_EVENT
-    print("=" * 70)
-    print("  FREXY CRAFLAND UDP  —  POWERED BY FREXY CRAFLAND UDP")
-    print("=" * 70)
     MAIN_LOOP = asyncio.new_event_loop()
     STOP_EVENT = threading.Event()
-    t = threading.Thread(target=start_loop_thread, args=(MAIN_LOOP,), daemon=True)
-    t.start()
-    start_web_server(5000)
+    threading.Thread(target=start_loop_thread, args=(MAIN_LOOP,), daemon=True).start()
+    start_web_server(int(os.environ.get("PORT", 5000)))
 
 if __name__ == "__main__":
     try:
